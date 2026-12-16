@@ -64,17 +64,24 @@
     bolso: {
       label: "Bolso",
       icon: "i-bag",
-      styles: ["Tote", "Bandolera", "Mochila", "Cartera"],
+      styles: ["Tote", "Bandolera", "Mochila", "Cartera", "Estrella"],
       fields: [
-        { key: "ancho", label: "Ancho", min: 18, max: 65, def: 40 },
-        { key: "alto", label: "Alto", min: 15, max: 50, def: 32 },
-        { key: "profundidad", label: "Profundidad", min: 4, max: 25, def: 14 },
-        { key: "largoCorrea", label: "Largo de correa/asas", min: 35, max: 140, def: 95 },
+        { key: "ancho", label: "Ancho", min: 14, max: 75, def: 40 },
+        { key: "alto", label: "Alto", min: 14, max: 65, def: 32 },
+        { key: "profundidad", label: "Profundidad", min: 4, max: 30, def: 14 },
+        { key: "largoCorrea", label: "Largo de correa/asas", min: 25, max: 150, def: 95 },
       ],
       options: [
         { key: "bolsillo", label: "Bolsillo externo", choices: ["No", "Sí"] },
         { key: "cierre", label: "Cierre", choices: ["No", "Sí"] },
       ],
+      presets: {
+        Tote: { ancho: 40, alto: 34, profundidad: 14, largoCorrea: 60 },
+        Bandolera: { ancho: 26, alto: 20, profundidad: 9, largoCorrea: 120 },
+        Mochila: { ancho: 32, alto: 42, profundidad: 16, largoCorrea: 75 },
+        Cartera: { ancho: 24, alto: 16, profundidad: 6, largoCorrea: 40 },
+        Estrella: { ancho: 34, alto: 34, profundidad: 10, largoCorrea: 95 },
+      },
     },
     otro: {
       label: "Otro / Personalizado",
@@ -117,7 +124,7 @@
 
   // ── piezas de dibujo ─────────────────────────────────────────────
   function svgWrap(inner, w, h) {
-    return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Pattern preview">${inner}</svg>`;
+    return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Pattern preview"><style>path,line,rect,circle,polygon{vector-effect:non-scaling-stroke;}</style>${inner}</svg>`;
   }
 
   function hLabel(x1, x2, y, text) {
@@ -240,32 +247,51 @@
   // ── pantalón ────────────────────────────────────────────────────
   function pants(v, o, showLabels) {
     const cx = 120;
-    const waist = n(v.cintura, 84);
-    const hip = n(v.cadera, 104);
-    const thigh = n(v.muslo, 60);
-    const knee = n(v.rodilla, 46);
-    const hem = n(v.bota, 44);
-    const rise = n(v.tiro, 30);
-    const length = n(v.largoTotal, 106);
+    const style = (o && o.estilo) || "Recto";
+    const waist = clamp(n(v.cintura, 84), 45, 150);
+    const hip = clamp(n(v.cadera, 104), 55, 165);
+    const thigh = clamp(n(v.muslo, 60), 28, 95);
+    const knee = clamp(n(v.rodilla, 46), 20, 75);
+    const hem = clamp(n(v.bota, 44), 16, 95);
+    const rise = clamp(n(v.tiro, 30), 16, 48);
+    const length = clamp(n(v.largoTotal, 106), 55, 145);
 
-    const waistY = 58;
-    const waistHalf = clamp(waist * 0.6, 34, 60);
-    const hipY = waistY + clamp(rise * 0.9, 24, 40);
-    const hipHalf = clamp(hip * 0.62, 42, 72);
-    const crotchY = waistY + clamp(rise * 3.2, 60, 96);
-    const hemY = clamp(crotchY + (length - rise) * 1.75, 210, 322);
-    const kneeY = crotchY + (hemY - crotchY) * 0.52;
+    const waistY = 56;
+    const waistHalf = clamp(waist * 0.56, 26, 78);
+    const hipY = waistY + clamp(rise * 0.9, 18, 42);
+    const hipHalf = clamp(hip * 0.58, 32, 86);
+    const crotchY = waistY + clamp(rise * 2.8, 52, 102);
+    const legSpan = Math.max(36, length - rise);
+    const hemY = clamp(crotchY + legSpan * 1.72, 175, 324);
+    const kneeY = crotchY + (hemY - crotchY) * 0.5;
 
-    const hemOuter = clamp(hipHalf + hem * 0.32 - 4, hipHalf - 4, 104);
-    const hemInner = 8;
-    const kneeOuter = hipHalf + (hemOuter - hipHalf) * 0.55;
-    const kneeInner = clamp(8 + (thigh - knee) * 0.15, 8, 20);
-    const innerCrotch = clamp(thigh * 0.16, 4, 12);
+    // Cada medida controla independientemente su tramo de pierna
+    const innerCrotch = clamp(thigh * 0.14, 4, 14);
+    const thighOuter = clamp(innerCrotch + thigh * 0.85, hipHalf - 8, 96);
+    let kneeOuter = clamp(innerCrotch + knee * 0.95, 22, 92);
+    let hemOuter = clamp(innerCrotch + hem * 0.98, 20, 106);
+
+    // Preservar rasgos característicos del estilo elegido
+    if (style === "Acampanado") {
+      const minFlare = Math.max(14, (kneeOuter - innerCrotch) * 0.28);
+      if (hemOuter < kneeOuter + minFlare) {
+        hemOuter = clamp(kneeOuter + minFlare, 28, 108);
+      }
+    } else if (style === "Skinny") {
+      kneeOuter = Math.min(kneeOuter, thighOuter - 3);
+      hemOuter = Math.min(hemOuter, kneeOuter - 3);
+    } else if (style === "Baggy") {
+      kneeOuter = Math.max(kneeOuter, thighOuter - 2);
+      hemOuter = Math.max(hemOuter, kneeOuter - 2);
+    }
+
+    const hemInner = style === "Acampanado" ? 6 : 8;
+    const kneeInner = clamp(8 + (thigh - knee) * 0.12, 7, 20);
 
     const d = [
       `M ${cx - waistHalf} ${waistY}`,
       `L ${cx - hipHalf} ${hipY}`,
-      `C ${cx - hipHalf - 2} ${hipY + 22} ${cx - kneeOuter} ${kneeY - 26} ${cx - kneeOuter} ${kneeY}`,
+      `C ${cx - thighOuter} ${hipY + 20} ${cx - kneeOuter} ${kneeY - 24} ${cx - kneeOuter} ${kneeY}`,
       `L ${cx - hemOuter} ${hemY - 8}`,
       `Q ${cx - hemOuter + 2} ${hemY} ${cx - hemOuter + 7} ${hemY}`,
       `L ${cx - hemInner - 8} ${hemY}`,
@@ -279,20 +305,20 @@
       `L ${cx + hemOuter - 7} ${hemY}`,
       `Q ${cx + hemOuter - 2} ${hemY} ${cx + hemOuter} ${hemY - 8}`,
       `L ${cx + kneeOuter} ${kneeY}`,
-      `C ${cx + kneeOuter} ${kneeY - 26} ${cx + hipHalf + 2} ${hipY + 22} ${cx + hipHalf} ${hipY}`,
+      `C ${cx + kneeOuter} ${kneeY - 24} ${cx + thighOuter} ${hipY + 20} ${cx + hipHalf} ${hipY}`,
       `L ${cx + waistHalf} ${waistY}`,
       "Z",
     ].join(" ");
 
-    const cargo =
-      o.cargo === "Sí"
-        ? `<rect x="${cx - hipHalf - 2}" y="${kneeY - 34}" width="20" height="22" rx="2" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-width="1.1" stroke-dasharray="3 2"/>
-           <rect x="${cx + hipHalf - 18}" y="${kneeY - 34}" width="20" height="22" rx="2" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-width="1.1" stroke-dasharray="3 2"/>`
-        : "";
+    const showCargo = o.cargo === "Sí" || style === "Cargo";
+    const cargo = showCargo
+      ? `<rect x="${cx - kneeOuter - 3}" y="${kneeY - 34}" width="18" height="22" rx="2" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-width="1.1" stroke-dasharray="3 2"/>
+         <rect x="${cx + kneeOuter - 15}" y="${kneeY - 34}" width="18" height="22" rx="2" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-width="1.1" stroke-dasharray="3 2"/>`
+      : "";
 
     const labels = showLabels
       ? hLabel(cx - waistHalf, cx + waistHalf, waistY - 9, "cintura") +
-        vLabel(cx + hipHalf + 12, hipY, hemY, "largo")
+        vLabel(Math.min(226, cx + Math.max(hipHalf, hemOuter) + 10), hipY, hemY, "largo")
       : "";
 
     return svgWrap(
@@ -389,6 +415,56 @@
     const dx = depth * 0.6;
     const dy = depth * 0.55;
     const type = o.estilo || o.tipo || "Tote";
+
+    if (type === "Estrella") {
+      const rx = clamp(w * 0.5, 42, 92);
+      const ry = clamp(h * 0.5, 42, 92);
+      const cy = 198;
+      const pts = [];
+      for (let i = 0; i < 10; i++) {
+        const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+        const factor = i % 2 === 0 ? 1 : 0.44;
+        const px = (cx + Math.cos(angle) * rx * factor).toFixed(1);
+        const py = (cy + Math.sin(angle) * ry * factor).toFixed(1);
+        pts.push(`${px},${py}`);
+      }
+      const backPts = [];
+      for (let i = 0; i < 10; i++) {
+        const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+        const factor = i % 2 === 0 ? 1 : 0.44;
+        const px = (cx + dx * 0.55 + Math.cos(angle) * rx * factor).toFixed(1);
+        const py = (cy - dy * 0.45 + Math.sin(angle) * ry * factor).toFixed(1);
+        backPts.push(`${px},${py}`);
+      }
+      const leftTipX = cx - rx * 0.95;
+      const rightTipX = cx + rx * 0.95;
+      const tipY = cy - ry * 0.31;
+      const starStrap = `<path d="M ${leftTipX} ${tipY} C ${leftTipX - 8} ${tipY - strap * 0.95} ${rightTipX + 8} ${tipY - strap * 0.95} ${rightTipX} ${tipY}" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" opacity=".62"/>`;
+      const starZip =
+        o.cierre === "Sí"
+          ? `<path d="M ${cx - rx * 0.42} ${cy - ry * 0.25} L ${cx + rx * 0.42} ${cy - ry * 0.25}" stroke="currentColor" stroke-width="1.4" stroke-dasharray="4 2" opacity=".7"/>
+             <circle cx="${cx + rx * 0.42}" cy="${cy - ry * 0.25}" r="2" fill="currentColor" opacity=".6"/>`
+          : "";
+      const starPocket =
+        o.bolsillo === "Sí"
+          ? `<circle cx="${cx}" cy="${cy + ry * 0.08}" r="${Math.min(rx, ry) * 0.24}" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-width="1.1" stroke-dasharray="3 2"/>`
+          : "";
+      const starLabels = showLabels
+        ? vLabel(Math.max(10, cx - rx - 14), cy - ry, cy + ry, "alto") +
+          hLabel(cx - rx, cx + rx, Math.min(326, cy + ry + 14), "ancho")
+        : "";
+      return svgWrap(
+        `<g>
+          ${starStrap}
+          <polygon points="${backPts.join(" ")}" fill="currentColor" fill-opacity=".04" stroke="currentColor" stroke-width="1" opacity=".4"/>
+          <polygon points="${pts.join(" ")}" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          ${starZip}${starPocket}
+        </g>
+        ${starLabels}`,
+        240,
+        340
+      );
+    }
 
     const straps = (() => {
       if (type === "Mochila") {
@@ -491,12 +567,57 @@
     return inner;
   }
 
+  function evaluateProportions(kind, values) {
+    const spec = GARMENTS[kind];
+    if (!spec) return { irregular: false, message: "" };
+    const v = values || {};
+    let extremeCount = 0;
+    for (const f of spec.fields) {
+      const val = v[f.key];
+      if (typeof val !== "number" || !isFinite(val)) continue;
+      if (val < f.min || val > f.max) return { irregular: true, message: "Dimensiones muy irregulares" };
+      const span = f.max - f.min;
+      if (span > 0 && (val <= f.min + span * 0.04 || val >= f.max - span * 0.04)) {
+        extremeCount++;
+      }
+    }
+    if (extremeCount >= 2) return { irregular: true, message: "Dimensiones muy irregulares" };
+
+    if (kind === "pantalon") {
+      const w = n(v.cintura, 84);
+      const h = n(v.cadera, 104);
+      const t = n(v.muslo, 60);
+      const k = n(v.rodilla, 46);
+      const r = n(v.tiro, 30);
+      const l = n(v.largoTotal, 106);
+      if (w > h * 1.18 || t > h * 0.85 || k > t * 1.15 || r > l * 0.52) {
+        return { irregular: true, message: "Dimensiones muy irregulares" };
+      }
+    } else if (kind === "camisa") {
+      const c = n(v.pecho, 98);
+      const w = n(v.cintura, 84);
+      const sh = n(v.hombros, 45);
+      if (w > c * 1.35 || sh > c * 0.72) {
+        return { irregular: true, message: "Dimensiones muy irregulares" };
+      }
+    } else if (kind === "bolso") {
+      const w = n(v.ancho, 40);
+      const h = n(v.alto, 32);
+      const d = n(v.profundidad, 14);
+      if (w / Math.max(1, h) > 3.2 || h / Math.max(1, w) > 3.2 || d > Math.min(w, h) * 0.9) {
+        return { irregular: true, message: "Dimensiones muy irregulares" };
+      }
+    }
+    return { irregular: false, message: "" };
+  }
+
   window.Costura = window.Costura || {};
   window.Costura.garments = {
     GARMENTS,
     defaultValues,
     defaultOptions,
     measureSummary,
+    evaluateProportions,
     render: garmentSvg,
     label: (kind) => (GARMENTS[kind] ? tg(GARMENTS[kind].label) : kind),
     styles: (kind) => (GARMENTS[kind] ? GARMENTS[kind].styles : []),

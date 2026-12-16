@@ -9,6 +9,7 @@
     "build": "tauri build",
     "build:msix": "tauri build --bundles msix",
     "build:nsis": "tauri build --bundles nsis",
+    "build:apk": "tauri android build --apk",
     "tauri": "tauri"
   },
   "keywords": [

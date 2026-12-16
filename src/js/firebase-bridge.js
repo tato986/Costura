@@ -1,6 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// Costura v2.0 — Puente Modular Firebase (App + Auth + Firestore Offline + Storage)
+// Costura v2.2 — Puente Modular Firebase (App + Auth + Firestore Real-Time + Storage)
 // ─────────────────────────────────────────────────────────────────────────────
+// - Sincronización directa en tiempo real con Cloud Firestore (`onSnapshot`)
+//   sobre `/talleres/{uid}/pedidos`, `/clientes`, `/insumos` y `/agenda`.
+// - Imágenes de pedidos gestionadas directamente con Firebase Storage.
 // - Carga la configuración desde el backend en Rust (`get_firebase_env_config`),
 //   que hidrata desde `.env` local sin hardcodear secretos en `src/` ni en Git.
 // - Usa los bundles modulares locales en `./vendor/firebase/` (cumple CSP 'self').
@@ -36,11 +39,13 @@ import {
   persistentLocalCache,
   connectFirestoreEmulator,
   doc,
+  deleteDoc,
   writeBatch,
   increment,
   getDoc,
   getDocs,
   collection,
+  onSnapshot,
 } from "./vendor/firebase/firebase-firestore.js";
 
 import {
@@ -72,19 +77,41 @@ const runtime = {
   app: null,
   auth: null,
   db: null,
-  storage: null,
   emulatorsConnected: false,
   currentUser: null,
   keyringRestoredUid: null,
   lastSyncSummary: null,
   lastAuthError: null,
+  syncing: false,
   listeners: new Set(),
 };
+
+function setSyncingState(active) {
+  runtime.syncing = Boolean(active);
+  window.dispatchEvent(
+    new CustomEvent("costura:sync-state", {
+      detail: {
+        active: runtime.syncing,
+        message: runtime.syncing ? "Sincronizando con la nube..." : "",
+      },
+    })
+  );
+  notifyListeners();
+}
 
 function getTauriInvoke() {
   return window.__TAURI__ && window.__TAURI__.core
     ? window.__TAURI__.core.invoke.bind(window.__TAURI__.core)
     : null;
+}
+
+function normalizeSupplyCategory(raw) {
+  let v = String(raw == null ? "" : raw).trim();
+  while (/^cat\./i.test(v)) {
+    v = v.slice(4).trim();
+  }
+  const collapsed = v.replace(/\s+/g, " ");
+  return collapsed || "otro";
 }
 
 export function getWorkshopPaths(uid) {
@@ -232,7 +259,11 @@ export async function initFromEnv(overrideSlots) {
       runtime.db = getFirestore(runtime.app);
     }
 
-    runtime.storage = getStorage(runtime.app);
+    try {
+      runtime.storage = getStorage(runtime.app);
+    } catch (_) {
+      runtime.storage = null;
+    }
 
     if (
       (runtime.slots.mode === "emulator" || runtime.slots.useEmulators) &&
@@ -244,7 +275,9 @@ export async function initFromEnv(overrideSlots) {
       try {
         connectAuthEmulator(runtime.auth, authUrl, { disableWarnings: true });
         connectFirestoreEmulator(runtime.db, fsHp.host, fsHp.port);
-        connectStorageEmulator(runtime.storage, stHp.host, stHp.port);
+        if (runtime.storage) {
+          connectStorageEmulator(runtime.storage, stHp.host, stHp.port);
+        }
         runtime.emulatorsConnected = true;
       } catch (_) {
         /* already connected */
@@ -268,6 +301,9 @@ export async function initFromEnv(overrideSlots) {
             /* keyring save warning non-fatal */
           }
         }
+        startRealtimeWorkshopSync(user.uid);
+      } else {
+        stopRealtimeWorkshopSync();
       }
       notifyListeners();
     });
@@ -395,6 +431,31 @@ export async function loginWithGoogle() {
     throw new Error("Firebase no está configurado. Verifica tu archivo .env o continúa en modo local.");
   }
   try {
+    // En Android (Tauri), usar el selector nativo de Google Play Services (igual que la app Kotlin)
+    if (window.CosturaAndroidAuth && typeof window.CosturaAndroidAuth.signInWithGoogle === "function") {
+      const idToken = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          window.__onCosturaAndroidGoogleResult = null;
+          reject(new Error("Tiempo de espera agotado al iniciar sesión con Google."));
+        }, 120000);
+        window.__onCosturaAndroidGoogleResult = (token, errMsg) => {
+          clearTimeout(timer);
+          window.__onCosturaAndroidGoogleResult = null;
+          if (token) {
+            resolve(String(token));
+          } else {
+            reject(new Error(errMsg || "No se pudo iniciar sesión con Google en Android."));
+          }
+        };
+        const webClientId = String(runtime.slots.googleWebClientId || "").trim();
+        window.CosturaAndroidAuth.signInWithGoogle(webClientId);
+      });
+      const credential = GoogleAuthProvider.credential(idToken);
+      const cred = await signInWithCredential(runtime.auth, credential);
+      await persistAuthenticatedUserInRust(cred.user);
+      return cred.user;
+    }
+
     const invoke = getTauriInvoke();
     if (invoke) {
       const idToken = await invoke("google_oauth_desktop_login");
@@ -454,29 +515,13 @@ export async function logout() {
 
 /**
  * Sanitiza un pedido antes de subirlo a Firestore:
- * - Limita `images` a un máximo de 4 referencias ligeras (para cumplir `images.size() <= 4`
- *   y el límite de 1 MB por documento de Firestore).
+ * - Política cero-Storage y cero-base64: NO se suben binarios ni rutas de escritorio.
+ * - Solo se sincronizan metadatos ligeros (`hasLocalImages`, `localImagesCount`).
  */
-function sanitizeOrderForFirestore(order, uid) {
-  const rawImages = Array.isArray(order.storageImages) && order.storageImages.length
-    ? order.storageImages
-    : Array.isArray(order.images)
-      ? order.images
-      : [];
-
-  const cleanImages = rawImages.slice(0, 4).map((item, idx) => {
-    if (typeof item === "string") {
-      // Si es un dataURL base64 local pesado, guardamos solo metadato de referencia en el documento Firestore
-      const isDataUrl = item.startsWith("data:");
-      return {
-        id: `img_${idx + 1}`,
-        storagePath: `/talleres/${uid}/pedidos/${order.id}/img_${idx + 1}.webp`,
-        downloadUrl: isDataUrl ? "" : item,
-        sizeBytes: item.length,
-      };
-    }
-    return item;
-  });
+function sanitizeOrderForFirestore(order) {
+  const localList = Array.isArray(order.localImages) ? order.localImages.filter(Boolean) : [];
+  const localImagesCount = localList.length > 0 ? localList.length : Math.max(0, parseInt(order.localImagesCount, 10) || 0);
+  const hasLocalImages = localImagesCount > 0 || Boolean(order.hasLocalImages);
 
   const dueDate = String(order.dueDate || "").slice(0, 10);
   const deliveryDate = order.deliveryDate ? String(order.deliveryDate).slice(0, 10) : null;
@@ -499,7 +544,9 @@ function sanitizeOrderForFirestore(order, uid) {
     revision: Math.max(1, parseInt(order.revision, 10) || 1),
     notes: Array.isArray(order.notes) ? order.notes : [],
     supplies: Array.isArray(order.supplies) ? order.supplies : [],
-    images: cleanImages,
+    images: [],
+    hasLocalImages,
+    localImagesCount,
     createdAt: String(order.createdAt || new Date().toISOString()),
     updatedAt: String(order.updatedAt || new Date().toISOString()),
   };
@@ -600,6 +647,8 @@ export async function syncAndMaterializeWorkshop({ materializeAllTables = true }
     ? "get_firestore_materialized_snapshot"
     : "get_firestore_export_preview";
 
+  setSyncingState(true);
+  try {
   const snapshot = await invoke(commandName, { uid });
   const db = runtime.db;
   const ops = [];
@@ -662,11 +711,15 @@ export async function syncAndMaterializeWorkshop({ materializeAllTables = true }
       ref: doc(db, "talleres", uid, "insumos", String(s.id)),
       data: {
         id: String(s.id),
+        code: String(s.code || "").slice(0, 60),
         name: String(s.name || "").slice(0, 120),
-        category: String(s.category || "otro"),
+        category: normalizeSupplyCategory(s.category),
         unit: String(s.unit || "unidad"),
         stock: Number(s.stock) || 0,
         minStock: Math.max(0, Number(s.minStock) || 0),
+        referenceStock: Math.max(0, Number(s.referenceStock ?? s.stock) || 0),
+        depleteWithoutAlert: Boolean(s.depleteWithoutAlert),
+        buyReminderEnabled: Boolean(s.buyReminderEnabled),
         unitCost: Math.max(0, Number(s.unitCost) || 0),
         supplier: String(s.supplier || "").slice(0, 160),
         notes: String(s.notes || "").slice(0, 1000),
@@ -769,6 +822,9 @@ export async function syncAndMaterializeWorkshop({ materializeAllTables = true }
   runtime.lastSyncSummary = summary;
   notifyListeners();
   return summary;
+  } finally {
+    setSyncingState(false);
+  }
 }
 
 /**
@@ -818,67 +874,167 @@ export async function applySupplyDeltaTransaction({
   return { movId, skipped: false };
 }
 
+let realtimeUnsubs = [];
+let realtimeActiveUid = null;
+let mirrorWriteQueue = Promise.resolve();
+let backgroundSyncTimer = null;
+
 /**
- * Sube una imagen comprimida (<= 400 KB WebP/JPEG) a Firebase Storage bajo
- * `/talleres/{uid}/pedidos/{orderId}/{imageId}.webp` y actualiza el gestor local
- * de caché LRU (`150 MB`) desmarcando `pending_upload`.
+ * Detiene todas las suscripciones `onSnapshot` activas de Firestore.
  */
-export async function uploadOrderImage(orderId, imageId, dataUrl) {
-  const invoke = getTauriInvoke();
-  if (invoke && dataUrl) {
+export function stopRealtimeWorkshopSync() {
+  for (const unsub of realtimeUnsubs) {
     try {
-      await invoke("cache_order_image", {
-        orderId: String(orderId),
-        imageId: String(imageId),
-        payload: String(dataUrl),
-        pendingUpload: true,
-      });
+      if (typeof unsub === "function") unsub();
     } catch (_) {
-      /* cache write warning non-fatal */
+      /* ignore unsubscribe error */
     }
   }
+  realtimeUnsubs = [];
+  realtimeActiveUid = null;
+}
 
-  await initFromEnv();
-  const user = runtime.auth && runtime.auth.currentUser;
-  if (!runtime.storage || !user) {
-    throw new Error("Debes iniciar sesión en Firebase para subir imágenes a Storage.");
+/**
+ * Suscripción activa en tiempo real (`onSnapshot`) a las subcolecciones de Firestore
+ * `/talleres/{uid}/pedidos`, `/clientes`, `/insumos` y `/agenda`.
+ * Cualquier cambio entre PC y Android actualiza inmediatamente el espejo local y la UI.
+ */
+export function startRealtimeWorkshopSync(uid) {
+  const cleanUid = String(uid || "").trim();
+  if (!cleanUid || !runtime.db) return;
+  if (realtimeActiveUid === cleanUid && realtimeUnsubs.length > 0) return;
+
+  stopRealtimeWorkshopSync();
+  realtimeActiveUid = cleanUid;
+
+  const collectionsMap = [
+    { fsName: "pedidos", localKey: "orders", seenNonEmpty: false },
+    { fsName: "clientes", localKey: "customers", seenNonEmpty: false },
+    { fsName: "insumos", localKey: "supplies", seenNonEmpty: false },
+    { fsName: "agenda", localKey: "reminders", seenNonEmpty: false },
+  ];
+
+  for (const entry of collectionsMap) {
+    const colRef = collection(runtime.db, "talleres", cleanUid, entry.fsName);
+    const unsub = onSnapshot(
+      colRef,
+      (querySnap) => {
+        if (realtimeActiveUid !== cleanUid) return;
+        // Ignorar ecos locales pendientes de confirmación en servidor
+        if (querySnap.metadata && querySnap.metadata.hasPendingWrites) return;
+
+        const docs = [];
+        querySnap.forEach((docSnap) => {
+          const item = docSnap.data();
+          if (item && typeof item === "object") {
+            const docItem = { id: docSnap.id, ...item };
+            if (entry.fsName === "insumos") {
+              docItem.category = normalizeSupplyCategory(docItem.category);
+            }
+            docs.push(docItem);
+          }
+        });
+
+        if (docs.length > 0) {
+          entry.seenNonEmpty = true;
+        } else if (!entry.seenNonEmpty) {
+          // Evitar vaciar datos locales si la nube aún no ha sido inicializada
+          return;
+        }
+
+        const invoke = getTauriInvoke();
+        if (!invoke) return;
+
+        mirrorWriteQueue = mirrorWriteQueue
+          .then(async () => {
+            if (realtimeActiveUid !== cleanUid) return;
+            const current = await invoke("get_state");
+            const currentData = current && current.data ? current.data : current;
+            if (!currentData || typeof currentData !== "object") return;
+            const nextState = { ...currentData, [entry.localKey]: docs };
+            const saved = await invoke("sync_mirror_state", { incoming: nextState });
+            window.dispatchEvent(
+              new CustomEvent("costura:remote-sync", {
+                detail: { collection: entry.fsName, data: saved || nextState },
+              })
+            );
+          })
+          .catch(() => {
+            /* non-fatal: se reintentará en el próximo snapshot */
+          });
+      },
+      () => {
+        /* error de red/permisos: Firestore reintenta automáticamente al reconectar */
+      }
+    );
+    realtimeUnsubs.push(unsub);
   }
-  const path = `talleres/${user.uid}/pedidos/${orderId}/${imageId}.webp`;
-  const ref = storageRef(runtime.storage, path);
-  await uploadString(ref, dataUrl, "data_url");
-  const downloadUrl = await getDownloadURL(ref);
+}
 
-  if (invoke) {
-    try {
-      await invoke("mark_cached_image_uploaded", {
-        orderId: String(orderId),
-        imageId: String(imageId),
-      });
-    } catch (_) {
-      /* non-fatal */
-    }
+/**
+ * Elimina un documento específico en Firestore (`/talleres/{uid}/{collectionName}/{docId}`)
+ * para propagar eliminaciones en tiempo real entre PC y Android.
+ */
+export async function deleteRemoteDoc(collectionName, docId) {
+  if (!runtime.auth || !runtime.auth.currentUser || !runtime.db) return false;
+  const uid = runtime.auth.currentUser.uid;
+  const cleanCol = String(collectionName || "").trim();
+  const cleanId = String(docId || "").trim();
+  if (!uid || !cleanCol || !cleanId) return false;
+  try {
+    await deleteDoc(doc(runtime.db, "talleres", uid, cleanCol, cleanId));
+    return true;
+  } catch (_) {
+    return false;
   }
+}
 
-  return {
-    id: imageId,
-    storagePath: `/${path}`,
-    downloadUrl,
-  };
+/**
+ * Sube una imagen comprimida de pedido directamente a Firebase Storage bajo
+ * `/talleres/{uid}/pedidos/{orderId}/{imageId}.webp` y devuelve su URL de descarga.
+ */
+export async function uploadOrderImageToFirebase(orderId, imageId, dataUrl) {
+  const uid = runtime.currentUser && runtime.currentUser.uid;
+  if (!uid || !runtime.storage || !dataUrl) {
+    return { id: String(imageId), url: String(dataUrl || "") };
+  }
+  const path = `talleres/${uid}/pedidos/${String(orderId)}/${String(imageId)}.webp`;
+  const fileRef = storageRef(runtime.storage, path);
+  await uploadString(fileRef, String(dataUrl), "data_url");
+  const url = await getDownloadURL(fileRef);
+  return { id: String(imageId), url };
 }
 
 /**
  * Sincroniza en segundo plano el estado local hacia Firestore cuando hay un usuario autenticado,
- * sin bloquear la interfaz local.
+ * sin bloquear la interfaz local (con debounce para agrupar cambios rápidos).
  */
-export async function backgroundSyncIfAuthenticated() {
+export function backgroundSyncIfAuthenticated() {
   if (!runtime.auth || !runtime.auth.currentUser || !runtime.db) {
-    return null;
+    return Promise.resolve(null);
   }
-  try {
-    return await syncAndMaterializeWorkshop({ materializeAllTables: false });
-  } catch (_) {
-    return null;
+  if (backgroundSyncTimer) {
+    clearTimeout(backgroundSyncTimer);
   }
+  return new Promise((resolve) => {
+    backgroundSyncTimer = setTimeout(async () => {
+      backgroundSyncTimer = null;
+      try {
+        const res = await syncAndMaterializeWorkshop({ materializeAllTables: false });
+        resolve(res);
+      } catch (err) {
+        const message = String((err && err.message) || err || "Error de sincronización con la nube");
+        console.error("[CosturaFirebaseBridge] Error en sincronización en segundo plano:", err);
+        window.__lastSyncError = message;
+        window.dispatchEvent(
+          new CustomEvent("costura:sync-error", {
+            detail: { message },
+          })
+        );
+        resolve(null);
+      }
+    }, 250);
+  });
 }
 
 const BridgeAPI = {
@@ -899,8 +1055,11 @@ const BridgeAPI = {
   logout,
   syncAndMaterializeWorkshop,
   backgroundSyncIfAuthenticated,
+  startRealtimeWorkshopSync,
+  stopRealtimeWorkshopSync,
+  deleteRemoteDoc,
   applySupplyDeltaTransaction,
-  uploadOrderImage,
+  uploadOrderImageToFirebase,
 };
 
 window.CosturaFirebaseBridge = BridgeAPI;

@@ -92,6 +92,87 @@ impl Store {
         self.dir.join("backups")
     }
 
+    pub fn order_images_dir(&self) -> PathBuf {
+        self.dir.join("order_images")
+    }
+
+    pub fn validate_safe_image_name(rel_name: &str) -> Result<&str, String> {
+        let trimmed = rel_name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 120
+            || trimmed.starts_with('.')
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains(':')
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err("Nombre de imagen local no válido.".into());
+        }
+        Ok(trimmed)
+    }
+
+    /// Guarda una imagen de referencia de pedido en `order_images/<uuid>.img` de forma atómica (solo PC).
+    pub fn save_local_order_image(&self, data_url: &str) -> Result<String, String> {
+        let trimmed = data_url.trim();
+        if !trimmed.starts_with("data:image/") {
+            return Err("Formato de imagen no soportado.".into());
+        }
+        if trimmed.len() > 8 * 1024 * 1024 {
+            return Err("La imagen excede el límite máximo de 8 MB.".into());
+        }
+        let dir = self.order_images_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("No se pudo crear la carpeta de imágenes: {e}"))?;
+        let rel_name = format!("img_{}.img", uuid::Uuid::new_v4());
+        let target = dir.join(&rel_name);
+        let tmp = dir.join(format!("{rel_name}.tmp"));
+
+        let write_res = (|| -> Result<(), String> {
+            let mut file = fs::File::create(&tmp)
+                .map_err(|e| format!("No se pudo crear archivo temporal de imagen: {e}"))?;
+            file.write_all(trimmed.as_bytes())
+                .map_err(|e| format!("No se pudo escribir la imagen local: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("No se pudo sincronizar la imagen local en disco: {e}"))?;
+            drop(file);
+            fs::rename(&tmp, &target)
+                .map_err(|e| format!("No se pudo finalizar el guardado de la imagen local: {e}"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(rel_name)
+    }
+
+    /// Lee una imagen local. Si fue movida o borrada en disco, devuelve `Ok(None)` sin fallar.
+    pub fn read_local_order_image(&self, rel_name: &str) -> Result<Option<String>, String> {
+        let safe = Self::validate_safe_image_name(rel_name)?;
+        let target = self.order_images_dir().join(safe);
+        if !target.exists() {
+            return Ok(None);
+        }
+        match fs::read_to_string(&target) {
+            Ok(content) if content.starts_with("data:image/") => Ok(Some(content)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Elimina una imagen local de forma idempotente.
+    pub fn delete_local_order_image(&self, rel_name: &str) -> Result<(), String> {
+        let safe = Self::validate_safe_image_name(rel_name)?;
+        let target = self.order_images_dir().join(safe);
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        Ok(())
+    }
+
     /// Carpeta de respaldos configurada por el usuario, o la predeterminada.
     pub fn resolve_backups_dir(&self, data: &AppData) -> PathBuf {
         let configured = data.settings.backup_dir.trim();
@@ -168,9 +249,19 @@ impl Store {
             if env_path.exists() {
                 if let Ok(raw) = fs::read_to_string(&env_path) {
                     if data.firebase.apply_dotenv_str(&raw) {
-                        break;
+                        return;
                     }
                 }
+            }
+        }
+
+        // En Android (o builds portátiles sin archivo `.env` junto al ejecutable),
+        // hidrata desde el `.env` embebido en tiempo de compilación en `OUT_DIR` si existe.
+        #[cfg(target_os = "android")]
+        {
+            const EMBEDDED_ENV: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_dotenv.txt"));
+            if !EMBEDDED_ENV.trim().is_empty() && !data.firebase.is_cloud_configured() {
+                let _ = data.firebase.apply_dotenv_str(EMBEDDED_ENV);
             }
         }
     }
@@ -213,7 +304,9 @@ impl Store {
         };
         let path = self.resolve_backups_dir(data).join(&file);
 
-        let json = serde_json::to_string_pretty(data)
+        let mut safe_data = data.clone();
+        safe_data.firebase = safe_data.firebase.redacted_for_disk();
+        let json = serde_json::to_string_pretty(&safe_data)
             .map_err(|e| format!("No se pudo preparar el respaldo: {e}"))?;
         fs::write(&path, json).map_err(|e| format!("No se pudo escribir el respaldo: {e}"))?;
 
@@ -457,5 +550,25 @@ mod tests {
         let raw_on_disk = fs::read_to_string(store.data_file()).unwrap();
         assert!(!raw_on_disk.contains("SECRET_IN_MEMORY_KEY"));
         assert!(raw_on_disk.contains("REEMPLAZAR_CON_FIREBASE_API_KEY"));
+    }
+
+    #[test]
+    fn imagenes_locales_guardan_leen_borran_y_manejan_archivo_faltante() {
+        let store = temp_store();
+        let sample_img = "data:image/webp;base64,UklGRh4AAABXRUJQ";
+        let rel = store.save_local_order_image(sample_img).unwrap();
+        assert!(rel.starts_with("img_"));
+        assert_eq!(store.read_local_order_image(&rel).unwrap().as_deref(), Some(sample_img));
+
+        // Simular borrado externo en disco -> devuelve Ok(None) sin error
+        let _ = fs::remove_file(store.order_images_dir().join(&rel));
+        assert_eq!(store.read_local_order_image(&rel).unwrap(), None);
+
+        // Borrado idempotente sobre archivo inexistente
+        assert!(store.delete_local_order_image(&rel).is_ok());
+
+        // Rechazo estricto de path traversal
+        assert!(store.read_local_order_image("../costura.json").is_err());
+        assert!(store.delete_local_order_image("sub\\img.img").is_err());
     }
 }

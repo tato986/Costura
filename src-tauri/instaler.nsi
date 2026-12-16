@@ -2,9 +2,9 @@
 ; Script de Instalación NSIS para Costura Taller (Tauri 2.x)
 ; ==========================================================
 
-!define APP_NAME "Costura Taller"
-!define APP_VERSION "0.1.0"
-!define APP_PUBLISHER "Lisandro Ramos"
+!define APP_NAME "Taller Costura"
+!define APP_VERSION "0.5.0"
+!define APP_PUBLISHER "JLRDev"
 !define APP_EXE "Costura.exe"
 !define INSTALL_DIR_NAME "CosturaTaller"
 
@@ -56,8 +56,12 @@ Section "CoreInstallation" SecCore
   ; Incluir el ejecutable compilado en release de Tauri
   File "/oname=${APP_EXE}" "target\release\costura.exe"
 
-  ; Incluir configuración de Firebase (.env) junto al ejecutable
-  File "..\.env"
+  ; Incluir configuración de Firebase (.env) si existe junto al proyecto
+  File /nonfatal "..\.env"
+
+  ; Limpiar reglas de firewall LAN heredadas de versiones anteriores (puerto 43825 ya no se usa)
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Taller Costura LAN Sync"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Taller Costura LAN Discovery UDP"'
 
   ; Crear el Desinstalador oficial en el directorio de la app
   WriteUninstaller "$INSTDIR\uninstall.exe"

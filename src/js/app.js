@@ -21,11 +21,54 @@
   const PRIORITY_KEYS = ["normal", "urgente", "prioritaria"];
   const STAGE_KEYS = ["recepcion", "corte", "costura", "prueba", "ajuste", "entrega", "seguimiento", "estado"];
 
+  const BUILTIN_SUPPLY_CATEGORIES = ["tela", "hilo", "boton", "cierre", "elastico", "entretela", "otro"];
+
   function prioLabel(key) {
     return t("prio." + key);
   }
+  function cleanSupplyCategory(raw) {
+    let v = String(raw == null ? "" : raw).trim();
+    while (/^cat\./i.test(v)) {
+      v = v.slice(4).trim();
+    }
+    return v.replace(/\s+/g, " ");
+  }
+  function supplyCategoryKey(raw) {
+    return normalizeSearchKey(cleanSupplyCategory(raw));
+  }
   function catLabel(key) {
-    return t("cat." + key);
+    const cleaned = cleanSupplyCategory(key);
+    if (!cleaned) return t("cat.otro");
+    const norm = normalizeSearchKey(cleaned);
+    if (norm === "todas") return t("cat.todas");
+    if (BUILTIN_SUPPLY_CATEGORIES.includes(norm)) return t("cat." + norm);
+    return cleaned;
+  }
+  function allSupplyCategories(extraCategory) {
+    const out = [];
+    const seen = new Set();
+    const push = (raw) => {
+      const cleaned = cleanSupplyCategory(raw);
+      if (!cleaned) return;
+      const norm = normalizeSearchKey(cleaned);
+      if (!norm || norm === "todas" || seen.has(norm)) return;
+      seen.add(norm);
+      out.push(BUILTIN_SUPPLY_CATEGORIES.includes(norm) ? norm : cleaned);
+    };
+    BUILTIN_SUPPLY_CATEGORIES.forEach(push);
+    ((state.data && state.data.customSupplyCategories) || []).forEach(push);
+    supplies().forEach((s) => push(s && s.category));
+    if (extraCategory) push(extraCategory);
+    return out;
+  }
+  function matchesSupplySearch(s, rawQuery) {
+    const q = normalizeSearchKey(cleanSupplyCategory(rawQuery || ""));
+    if (!q) return true;
+    const catClean = cleanSupplyCategory(s && s.category);
+    const hay = normalizeSearchKey(
+      `${(s && s.name) || ""} ${(s && s.code) || ""} ${catClean} ${catLabel(catClean)} ${(s && s.unit) || ""} ${unitLabel((s && s.unit) || "")} ${(s && s.supplier) || ""} ${(s && s.notes) || ""}`
+    );
+    return hay.includes(q);
   }
   function unitLabel(key) {
     return t("unit." + key);
@@ -52,6 +95,8 @@
 
   let orderForm = null;
   let pendingOrderAfterClient = false;
+  const RECENT_SUPPLY_GRACE_MS = 8000;
+  const recentSupplyMutations = new Map();
 
   // ─────────────────────────── Utilidades ───────────────────────────
 
@@ -256,10 +301,50 @@
 
   // ─────────────────────────── Llamadas al backend ───────────────────────────
 
+  const REALTIME_SYNC_COMMANDS = new Set([
+    "save_customer",
+    "delete_customer",
+    "save_order",
+    "delete_order",
+    "set_order_status",
+    "add_order_note",
+    "delete_order_note",
+    "save_reminder",
+    "toggle_reminder",
+    "delete_reminder",
+    "save_supply",
+    "delete_supply",
+    "add_supply_stock",
+    "save_settings",
+    "set_supply_deplete_mode",
+    "set_supply_buy_reminder",
+    "add_supply_category",
+    "delete_supply_category",
+    "save_garment_template",
+    "delete_garment_template",
+  ]);
+
+  const DELETE_COMMAND_COLLECTION = {
+    delete_customer: "clientes",
+    delete_order: "pedidos",
+    delete_supply: "insumos",
+    delete_reminder: "agenda",
+  };
+
   async function call(command, args) {
     if (!invoke) throw new Error("Esta ventana debe abrirse desde la aplicación Costura.");
     try {
-      return await invoke(command, args || {});
+      const result = await invoke(command, args || {});
+      if (REALTIME_SYNC_COMMANDS.has(command) && window.CosturaFirebaseBridge) {
+        const delCol = DELETE_COMMAND_COLLECTION[command];
+        if (delCol && args && args.id && window.CosturaFirebaseBridge.deleteRemoteDoc) {
+          window.CosturaFirebaseBridge.deleteRemoteDoc(delCol, args.id).catch(() => {});
+        }
+        if (window.CosturaFirebaseBridge.backgroundSyncIfAuthenticated) {
+          window.CosturaFirebaseBridge.backgroundSyncIfAuthenticated();
+        }
+      }
+      return result;
     } catch (err) {
       const message = typeof err === "string" ? err : err && err.message ? err.message : String(err);
       toast(message || "Ocurrió un error.", "error", 6000);
@@ -1331,11 +1416,23 @@
 
   // ─────────────────────────── Modales ───────────────────────────
 
+  let modalDirty = false;
+
+  function normalizeSearchKey(raw) {
+    return String(raw || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function openModal(html, opts) {
     const dlg = $("#modal");
     const wide = !!(opts && opts.wide);
     dlg.className = "modal" + (wide ? " wide" : "");
     dlg.innerHTML = html;
+    modalDirty = false;
     const body = dlg.querySelector(".modal-body");
     if (body) body.scrollTop = 0;
     if (!dlg.open) dlg.showModal();
@@ -1347,9 +1444,23 @@
 
   function closeModal() {
     const dlg = $("#modal");
+    modalDirty = false;
     if (dlg && dlg.open) dlg.close();
     state.currentOrderId = null;
     orderForm = null;
+  }
+
+  async function requestCloseModal() {
+    if (modalDirty) {
+      const discard = await confirmDialog({
+        title: "Cambios sin guardar",
+        message: "Tienes cambios sin guardar en este formulario. ¿Deseas cerrar y descartarlos?",
+        okLabel: "Descartar",
+        danger: true,
+      });
+      if (!discard) return;
+    }
+    closeModal();
   }
 
   function confirmDialog(opts) {
@@ -1403,7 +1514,10 @@
       measureNotes: (order && order.measurements && order.measurements.notes) || "",
       customerId: (order && order.customerId) || presetCustomerId || (customers()[0] ? customers()[0].id : ""),
       supplies: order && Array.isArray(order.supplies) ? JSON.parse(JSON.stringify(order.supplies)) : [],
-      images: order && Array.isArray(order.images) ? order.images.slice() : [],
+      images: [],
+      localImages: order && Array.isArray(order.localImages) ? order.localImages.slice() : [],
+      localImagePreviews: {},
+      remoteLocalImagesCount: order ? (order.localImagesCount || (Array.isArray(order.localImages) ? order.localImages.length : 0)) : 0,
     };
     ["camisa", "pantalon", "vestido", "bolso", "otro"].forEach((k) => {
       form.values[k] = G.defaultValues(k);
@@ -1486,7 +1600,10 @@
                   </div>
                   <div class="field">
                     <label class="label" for="orderStyle">${esc(t("orderForm.styleLabel"))}</label>
-                    <select class="select" id="orderStyle" name="styleName"></select>
+                    <div style="display:flex;gap:6px">
+                      <select class="select" id="orderStyle" name="styleName" style="flex:1"></select>
+                      <button class="btn btn-secondary btn-sm" type="button" data-action="add-garment-style" title="Agregar nuevo estilo / corte">+</button>
+                    </div>
                   </div>
                   <div class="field">
                     <label class="label" for="orderPriority">${esc(t("orderForm.priorityLabel"))}</label>
@@ -1587,9 +1704,19 @@
     const styleSelect = $("#orderStyle");
     if (styleSelect) {
       const styles = G.styles(orderForm.type).slice();
+      const customForType = ((state.data && state.data.customGarmentTemplates) || []).filter(
+        (tpl) => tpl.baseType === orderForm.type
+      );
+      customForType.forEach((tpl) => {
+        if (tpl.name && !styles.some((s) => normalizeSearchKey(s) === normalizeSearchKey(tpl.name))) {
+          styles.push(tpl.name);
+        }
+      });
       if (orderForm.style && !styles.includes(orderForm.style)) styles.push(orderForm.style);
       if (!orderForm.style) orderForm.style = styles[0] || "";
-      styleSelect.innerHTML = styles.map((s) => `<option value="${esc(s)}" ${s === orderForm.style ? "selected" : ""}>${esc(tg(s))}</option>`).join("");
+      styleSelect.innerHTML = styles
+        .map((s) => `<option value="${esc(s)}" ${s === orderForm.style ? "selected" : ""}>${esc(tg(s))}</option>`)
+        .join("");
     }
     $$("#modal .type-card").forEach((card) => {
       card.classList.toggle("is-active", card.dataset.type === orderForm.type);
@@ -1611,13 +1738,16 @@
     const spec = G.GARMENTS[type];
     const values = orderForm.values[type] || {};
 
-    const sliders = (spec.fields || [])
+    const inputs = (spec.fields || [])
       .map((f) => {
-        const value = Math.round(num(values[f.key] != null ? values[f.key] : f.def));
-        const pct = Math.round(((value - f.min) / (f.max - f.min)) * 100);
+        const rawVal = values[f.key] != null ? values[f.key] : f.def;
+        const value = Math.round(num(rawVal) * 10) / 10;
         return `<div class="measure-row">
-          <div class="measure-top"><span class="measure-name">${esc(tg(f.label))}</span><span class="measure-val" data-value-for="${f.key}">${value} cm</span></div>
-          <input type="range" min="${f.min}" max="${f.max}" step="1" value="${value}" data-measure="${f.key}" style="--fill:${pct}%" aria-label="${esc(tg(f.label))}" />
+          <div class="measure-top"><label class="measure-name" for="meas-${type}-${f.key}">${esc(tg(f.label))}</label><span class="tiny muted">${f.min}–${f.max} cm</span></div>
+          <div class="measure-input-wrap">
+            <input type="number" class="input input-sm measure-num-input" id="meas-${type}-${f.key}" min="${f.min}" max="${f.max}" step="0.5" value="${value}" data-measure="${f.key}" aria-label="${esc(tg(f.label))}" />
+            <span class="measure-unit">cm</span>
+          </div>
         </div>`;
       })
       .join("");
@@ -1634,15 +1764,21 @@
       .join("");
 
     const presets = G.presets(type);
-    const presetRow = presets
-      ? `<div class="preset-row" style="margin-bottom:4px">
-          ${Object.keys(presets)
-            .map((name) => `<button class="preset" type="button" data-action="apply-preset" data-preset="${esc(name)}">${esc(tg(name))}</button>`)
-            .join("")}
-        </div>`
-      : "";
+    const customTpls = (state.data && state.data.customGarmentTemplates || []).filter((tpl) => tpl.baseType === type);
+    const presetButtons = [
+      ...(presets
+        ? Object.keys(presets).map(
+            (name) => `<button class="preset" type="button" data-action="apply-preset" data-preset="${esc(name)}">${esc(tg(name))}</button>`
+          )
+        : []),
+      ...customTpls.map(
+        (tpl) => `<button class="preset preset-custom" type="button" data-action="apply-custom-template" data-template-id="${esc(tpl.id)}" title="${esc(tpl.styleName || tpl.baseType)}">★ ${esc(tpl.name)}</button>`
+      ),
+      `<button class="preset preset-save" type="button" data-action="save-custom-template">+ Guardar molde</button>`,
+    ];
+    const presetRow = `<div class="preset-row" style="margin-bottom:4px">${presetButtons.join("")}</div>`;
 
-    area.innerHTML = `<div class="measure-grid">${sliders}</div>
+    area.innerHTML = `<div class="measure-grid">${inputs}</div>
       <div class="form-grid" style="margin-top:12px">${options}</div>
       ${presetRow}`;
   }
@@ -1686,14 +1822,21 @@
       .join("");
 
     const availableSupplies = suppList.filter((s) => !used.some((u) => u.supplyId === s.id));
+    const q = normalizeSearchKey(orderForm.supplyQuery || "");
+    const filteredSupplies = q
+      ? availableSupplies.filter((s) => matchesSupplySearch(s, orderForm.supplyQuery))
+      : availableSupplies;
     const addSection = suppList.length
-      ? `<div class="order-supply-add-bar">
+      ? `<div class="order-supply-search-wrap">
+          <input type="search" class="input input-sm" id="orderSupplySearch" placeholder="Buscar insumo por nombre, código o tipo..." value="${esc(orderForm.supplyQuery || "")}" autocomplete="off" />
+        </div>
+        <div class="order-supply-add-bar">
           <select class="select select-sm" id="orderSupplyPicker">
-            <option value="">${esc(t("orderForm.pickSupply"))}</option>
-            ${availableSupplies
+            <option value="">${esc(q ? `${filteredSupplies.length} coincidencia(s)…` : t("orderForm.pickSupply"))}</option>
+            ${filteredSupplies
               .map(
                 (s) =>
-                  `<option value="${esc(s.id)}">${esc(s.name)} (${s.stock} ${esc(unitLabel(s.unit))} ${esc(t("orderForm.available"))} · ${money(s.unitCost)}/${esc(unitLabel(s.unit))})</option>`
+                  `<option value="${esc(s.id)}">${s.code ? `[${esc(s.code)}] ` : ""}${esc(s.name)} (${s.stock} ${esc(unitLabel(s.unit))} ${esc(t("orderForm.available"))} · ${money(s.unitCost)}/${esc(unitLabel(s.unit))})</option>`
               )
               .join("")}
           </select>
@@ -1715,22 +1858,63 @@
     </div>`;
   }
 
+  const isAndroidClient = /Android/i.test(navigator.userAgent || "");
+
   function renderOrderImagesGrid() {
     const grid = $("#orderImagesGrid");
+    const section = $("#orderImagesSection");
+    const dropZone = $("#imagesDropZone");
     if (!grid || !orderForm) return;
-    const imgs = orderForm.images || [];
-    if (!imgs.length) {
+
+    if (isAndroidClient) {
+      if (dropZone) dropZone.style.display = "none";
+      const count = orderForm.remoteLocalImagesCount || 0;
+      if (count > 0) {
+        grid.innerHTML = `<div class="muted small" style="margin-top:6px">Este pedido tiene ${count} foto(s) de referencia guardadas en la PC.</div>`;
+      } else if (section) {
+        section.style.display = "none";
+      }
+      return;
+    }
+
+    const rels = orderForm.localImages || [];
+    if (!rels.length) {
       grid.innerHTML = `<div class="muted tiny" style="margin-top:8px">${esc(t("orderForm.noImagesYet"))}</div>`;
       return;
     }
-    grid.innerHTML = imgs
-      .map(
-        (src, idx) => `<div class="image-thumb-card">
-          <img src="${src}" alt="Foto ${idx + 1}" data-action="view-image-full" data-img-src="${esc(src)}" title="${esc(t("detail.clickToEnlarge"))}" />
+    const previews = orderForm.localImagePreviews || {};
+    grid.innerHTML = rels
+      .map((rel, idx) => {
+        const src = previews[rel];
+        const previewHtml =
+          typeof src === "string" && src.startsWith("data:image/")
+            ? `<img src="${src}" alt="Foto ${idx + 1}" data-action="view-image-full" data-img-src="${esc(src)}" title="${esc(t("detail.clickToEnlarge"))}" />`
+            : src === null
+            ? `<div class="muted tiny" style="padding:12px;text-align:center">Archivo no encontrado en disco</div>`
+            : `<div class="muted tiny" style="padding:12px;text-align:center">Cargando...</div>`;
+        return `<div class="image-thumb-card">
+          ${previewHtml}
+          <span class="image-lan-badge">Solo en PC</span>
           <button type="button" class="image-thumb-del" data-action="remove-order-image" data-idx="${idx}" title="${esc(t("common.delete"))}"><svg><use href="#i-x"/></svg></button>
-        </div>`
-      )
+        </div>`;
+      })
       .join("");
+
+    rels.forEach((rel) => {
+      if (Object.prototype.hasOwnProperty.call(previews, rel)) return;
+      previews[rel] = undefined;
+      call("read_order_local_image", { relName: rel })
+        .then((dataUrl) => {
+          if (!orderForm || !orderForm.localImagePreviews) return;
+          orderForm.localImagePreviews[rel] = dataUrl || null;
+          renderOrderImagesGrid();
+        })
+        .catch(() => {
+          if (!orderForm || !orderForm.localImagePreviews) return;
+          orderForm.localImagePreviews[rel] = null;
+          renderOrderImagesGrid();
+        });
+    });
   }
 
   function setupOrderImageUploader() {
@@ -1763,7 +1947,7 @@
   }
 
   function processOrderImages(files) {
-    if (!orderForm) return;
+    if (isAndroidClient || !orderForm) return;
     const imgFiles = files.filter((f) => f.type.startsWith("image/"));
     if (!imgFiles.length) {
       toast(t("toast.selectValidImages"), "warn");
@@ -1774,25 +1958,24 @@
       const reader = new FileReader();
       reader.onload = (ev) => {
         const rawUrl = ev.target.result;
-        compressImage(rawUrl, 1280, 0.75, (compressed) => {
-          if (!orderForm.images) orderForm.images = [];
-          if (orderForm.images.length >= 4) {
+        compressImage(rawUrl, 1280, 0.75, async (compressed) => {
+          if (!orderForm) return;
+          if (!orderForm.localImages) orderForm.localImages = [];
+          if (!orderForm.localImagePreviews) orderForm.localImagePreviews = {};
+          if (orderForm.localImages.length >= 4) {
             toast(t("toast.maxImagesReached"), "warn");
             return;
           }
-          orderForm.images.push(compressed);
-          const idx = orderForm.images.length;
-          const ordId = orderForm.editingId || "draft";
-          if (invoke) {
-            invoke("cache_order_image", {
-              orderId: String(ordId),
-              imageId: `img_${idx}`,
-              payload: String(compressed),
-              pendingUpload: true,
-            }).catch(() => {});
+          try {
+            const relName = await call("save_order_local_image", { dataUrl: String(compressed) });
+            orderForm.localImages.push(relName);
+            orderForm.localImagePreviews[relName] = compressed;
+            modalDirty = true;
+            renderOrderImagesGrid();
+            renderOrderPreview();
+          } catch (err) {
+            /* call() ya muestra el error */
           }
-          renderOrderImagesGrid();
-          renderOrderPreview();
         });
       };
       reader.readAsDataURL(file);
@@ -1846,6 +2029,18 @@
     } else {
       const options = Object.assign({}, orderForm.options[type], { estilo: orderForm.style });
       svg.innerHTML = G.render(type, orderForm.values[type], options, { labels: false });
+    }
+    const propEval = G.evaluateProportions ? G.evaluateProportions(type, orderForm.values[type]) : { irregular: false, message: "" };
+    let warnEl = $("#previewProportionWarn");
+    if (!warnEl && caption && caption.parentNode) {
+      warnEl = document.createElement("div");
+      warnEl.id = "previewProportionWarn";
+      warnEl.className = "proportion-warn";
+      caption.parentNode.insertBefore(warnEl, caption);
+    }
+    if (warnEl) {
+      warnEl.textContent = propEval.irregular ? `⚠ ${propEval.message}` : "";
+      warnEl.style.display = propEval.irregular ? "" : "none";
     }
 
     const typeDisplay = type === "otro" && orderForm.customType ? orderForm.customType : G.label(type);
@@ -1914,7 +2109,8 @@
         cut: u.cut || "",
         note: u.note || "",
       })),
-      images: orderForm.images || [],
+      images: [],
+      localImages: orderForm.localImages || [],
     };
   }
 
@@ -2325,9 +2521,14 @@
         break;
       }
       case "remove-order-image": {
-        if (!orderForm || !orderForm.images) break;
+        if (isAndroidClient || !orderForm || !orderForm.localImages) break;
         const idx = Number(el.dataset.idx);
-        orderForm.images.splice(idx, 1);
+        const [removed] = orderForm.localImages.splice(idx, 1);
+        if (removed) {
+          if (orderForm.localImagePreviews) delete orderForm.localImagePreviews[removed];
+          call("delete_order_local_image", { relName: removed }).catch(() => {});
+        }
+        modalDirty = true;
         renderOrderImagesGrid();
         renderOrderPreview();
         break;
@@ -2385,7 +2586,7 @@
         openReminderForm(id);
         break;
       case "close-modal":
-        closeModal();
+        await requestCloseModal();
         break;
       case "clear-filters":
         state.orderQuery = "";
@@ -2422,6 +2623,111 @@
         }
         renderOrderMeasureArea();
         renderOrderPreview();
+        modalDirty = true;
+        break;
+      }
+      case "apply-custom-template": {
+        if (!orderForm) break;
+        const tpl = (state.data && state.data.customGarmentTemplates || []).find((x) => x.id === el.dataset.templateId);
+        if (!tpl) break;
+        orderForm.type = tpl.baseType || orderForm.type;
+        if (tpl.styleName) orderForm.style = tpl.styleName;
+        if (tpl.values) Object.assign(orderForm.values[orderForm.type], tpl.values);
+        if (tpl.options) Object.assign(orderForm.options[orderForm.type], tpl.options);
+        renderOrderTypeAreas();
+        renderOrderMeasureArea();
+        renderOrderPreview();
+        modalDirty = true;
+        toast(`Molde "${tpl.name}" aplicado`, "success");
+        break;
+      }
+      case "add-garment-style": {
+        if (!orderForm) break;
+        const isOther = orderForm.type === "otro";
+        const defaultName = isOther ? (orderForm.customType || "").trim() : "";
+        const promptMsg = isOther
+          ? "Nombre del artículo o estilo personalizado para guardar en 'Otro' (ej. Llavero personaje):"
+          : `Nuevo estilo o corte para ${G.label(orderForm.type)}:`;
+        const name = window.prompt(promptMsg, defaultName);
+        if (!name || !name.trim()) break;
+        const cleanName = name.trim();
+        try {
+          state.data = await call("save_garment_template", {
+            input: {
+              id: null,
+              name: cleanName,
+              baseType: orderForm.type,
+              styleName: cleanName,
+              values: orderForm.values[orderForm.type] || {},
+              options: orderForm.options[orderForm.type] || {},
+            },
+          });
+          orderForm.style = cleanName;
+          if (isOther) {
+            orderForm.customType = cleanName;
+            const inp = $("#orderCustomType");
+            if (inp) inp.value = cleanName;
+          }
+          modalDirty = true;
+          renderOrderTypeAreas();
+          renderOrderMeasureArea();
+          renderOrderPreview();
+          toast(`"${cleanName}" guardado en ${G.label(orderForm.type)}`, "success");
+        } catch (err) {
+          /* call() ya muestra el error */
+        }
+        break;
+      }
+      case "save-custom-template": {
+        if (!orderForm) break;
+        const defaultName = `${G.label(orderForm.type)} ${orderForm.style || ""}`.trim();
+        const name = window.prompt("Nombre para guardar este molde/tipo de prenda:", defaultName);
+        if (!name || !name.trim()) break;
+        try {
+          state.data = await call("save_garment_template", {
+            input: {
+              id: null,
+              name: name.trim(),
+              baseType: orderForm.type,
+              styleName: orderForm.style || "",
+              values: orderForm.values[orderForm.type] || {},
+              options: orderForm.options[orderForm.type] || {},
+            },
+          });
+          renderOrderMeasureArea();
+          toast(`Molde "${name.trim()}" guardado`, "success");
+        } catch (err) {
+          /* call() ya muestra el error */
+        }
+        break;
+      }
+      case "add-supply-category": {
+        const name = window.prompt("Nombre del nuevo tipo de insumo (ej. Encaje, Lentejuela, Broche):");
+        const cleaned = cleanSupplyCategory(name);
+        if (!cleaned) break;
+        try {
+          state.data = await call("add_supply_category", { name: cleaned });
+          const customList = (state.data && state.data.customSupplyCategories) || [];
+          const saved = customList.find((c) => supplyCategoryKey(c) === supplyCategoryKey(cleaned)) || cleaned;
+          const sel = $("#supCategory");
+          if (sel) {
+            const opts = allSupplyCategories(saved);
+            sel.innerHTML = opts
+              .map((c) => `<option value="${esc(c)}" ${supplyCategoryKey(c) === supplyCategoryKey(saved) ? "selected" : ""}>${esc(catLabel(c))}</option>`)
+              .join("");
+            sel.value = saved;
+          }
+          const filterSel = $("#supplyCategoryFilter");
+          if (filterSel) {
+            const currentCat = state.supplyCategory || "todas";
+            filterSel.innerHTML = ["todas", ...allSupplyCategories()]
+              .map((c) => `<option value="${esc(c)}" ${supplyCategoryKey(currentCat) === supplyCategoryKey(c) ? "selected" : ""}>${esc(catLabel(c))}</option>`)
+              .join("");
+          }
+          toast(`Tipo de insumo "${catLabel(saved)}" agregado`, "success");
+        } catch (err) {
+          /* call() ya muestra el error */
+        }
         break;
       }
       case "set-status":
@@ -2660,18 +2966,7 @@
         break;
       }
       case "purge-image-cache": {
-        try {
-          const stats = await call("purge_image_cache_lru");
-          const mbUsed = (Number(stats.totalBytes || 0) / (1024 * 1024)).toFixed(2);
-          const mbMax = (Number(stats.maxBytes || 0) / (1024 * 1024)).toFixed(0);
-          toast(
-            `Caché LRU de imágenes: ${mbUsed} MB / ${mbMax} MB (${stats.totalFiles} archivos, ${stats.pendingUploadFiles} pendientes de subida protegidos, ${stats.evictedLastRun} purgados).`,
-            "info",
-            7000
-          );
-        } catch (e) {
-          /* avisado */
-        }
+        toast("Las imágenes se gestionan directamente en Firebase Storage.", "info", 4000);
         break;
       }
       case "seed-demo":
@@ -3023,11 +3318,13 @@
       if (kind === "supply") {
         const supplyId = form.dataset.id;
         const fd = new FormData(form);
+        const savedCategory = cleanSupplyCategory(fd.get("category") || "otro") || "otro";
         state.data = await call("save_supply", {
           input: {
             id: supplyId || null,
+            code: String(fd.get("code") || "").trim(),
             name: String(fd.get("name") || "").trim(),
-            category: String(fd.get("category") || "otro"),
+            category: savedCategory,
             unit: String(fd.get("unit") || "unidad").trim(),
             stock: num(fd.get("stock")),
             minStock: num(fd.get("minStock")),
@@ -3036,6 +3333,24 @@
             notes: String(fd.get("notes") || "").trim(),
           },
         });
+        const savedSupplies = (state.data && state.data.supplies) || [];
+        const savedRecord = supplyId
+          ? savedSupplies.find((item) => item.id === supplyId)
+          : savedSupplies[savedSupplies.length - 1];
+        const persistedCategory = cleanSupplyCategory((savedRecord && savedRecord.category) || savedCategory) || "otro";
+        if (savedRecord && savedRecord.id) {
+          recentSupplyMutations.set(savedRecord.id, {
+            record: { ...savedRecord, category: persistedCategory },
+            at: Date.now(),
+          });
+        }
+        if (
+          state.supplyCategory &&
+          supplyCategoryKey(state.supplyCategory) !== "todas" &&
+          supplyCategoryKey(state.supplyCategory) !== supplyCategoryKey(persistedCategory)
+        ) {
+          state.supplyCategory = persistedCategory;
+        }
         closeModal();
         render();
         toast(supplyId ? t("toast.supplyUpdated") : t("toast.supplyCreated"), "success");
@@ -3060,9 +3375,15 @@
         if (!orderForm) return;
         const payload = readOrderForm(form);
         state.data = await call("save_order", { input: payload });
+        const savedOrder = payload.id
+          ? (state.data.orders || []).find((o) => o.id === payload.id)
+          : (state.data.orders || [])[state.data.orders.length - 1];
         closeModal();
         render();
         toast(payload.id ? t("toast.orderUpdated") : t("toast.orderCreated"), "success");
+        if (savedOrder && Array.isArray(savedOrder.images) && savedOrder.images.length > 0) {
+          scheduleLanDirectImageSync(savedOrder.id);
+        }
         return;
       }
 
@@ -3093,12 +3414,12 @@
 
   function viewInsumos() {
     const suppList = supplies();
-    const q = (state.supplyQuery || "").trim().toLowerCase();
     const cat = state.supplyCategory || "todas";
+    const catKey = supplyCategoryKey(cat);
 
     const filtered = suppList.filter((s) => {
-      if (cat !== "todas" && s.category !== cat) return false;
-      if (q && !`${s.name} ${s.category} ${catLabel(s.category)} ${s.unit} ${s.supplier || ""} ${s.notes || ""}`.toLowerCase().includes(q)) return false;
+      if (catKey !== "todas" && supplyCategoryKey(s.category) !== catKey) return false;
+      if (!matchesSupplySearch(s, state.supplyQuery)) return false;
       return true;
     });
 
@@ -3106,9 +3427,9 @@
     const outStock = suppList.filter((s) => s.stock <= 0);
     const totalInventoryValue = suppList.reduce((sum, s) => sum + Math.max(0, s.stock) * (s.unitCost || 0), 0);
 
-    const categories = ["todas", "tela", "hilo", "boton", "cierre", "elastico", "entretela", "otro"];
+    const categories = ["todas", ...allSupplyCategories()];
     const categoryOptions = categories
-      .map((c) => `<option value="${c}" ${cat === c ? "selected" : ""}>${esc(catLabel(c))}</option>`)
+      .map((c) => `<option value="${esc(c)}" ${catKey === supplyCategoryKey(c) ? "selected" : ""}>${esc(catLabel(c))}</option>`)
       .join("");
 
     const rows = filtered
@@ -3204,7 +3525,6 @@
   function openSupplyForm(supplyId) {
     const s = supplyId ? supplyById(supplyId) : null;
     const isEdit = Boolean(s);
-    const catList = ["tela", "hilo", "boton", "cierre", "elastico", "entretela", "otro"];
     const unitList = ["yarda", "metro", "unidad", "cono", "rollo", "par", "otro"];
 
     const html = `<form data-form="supply" data-id="${esc(supplyId || "")}" autocomplete="off">
@@ -3218,15 +3538,24 @@
         </div>
         <div class="modal-body">
           <div class="form-grid">
-            <div class="field full">
+            <div class="field">
               <label class="label" for="supName">${esc(t("supplyForm.nameLabel"))} <span style="color:var(--accent)">*</span></label>
               <input class="input" id="supName" name="name" maxlength="120" required placeholder="${esc(t("supplyForm.namePlaceholder"))}" value="${esc(s ? s.name : "")}" />
             </div>
             <div class="field">
+              <label class="label" for="supCode">Código / SKU (opcional)</label>
+              <input class="input" id="supCode" name="code" maxlength="60" placeholder="Ej. TEL-001" value="${esc(s ? s.code || "" : "")}" />
+            </div>
+            <div class="field">
               <label class="label" for="supCategory">${esc(t("supplies.colCategory"))}</label>
-              <select class="select" id="supCategory" name="category">
-                ${catList.map((c) => `<option value="${c}" ${s && s.category === c ? "selected" : ""}>${esc(catLabel(c))}</option>`).join("")}
-              </select>
+              <div style="display:flex;gap:6px">
+                <select class="select" id="supCategory" name="category" style="flex:1">
+                  ${allSupplyCategories(s && s.category)
+                    .map((c) => `<option value="${esc(c)}" ${s && supplyCategoryKey(s.category) === supplyCategoryKey(c) ? "selected" : ""}>${esc(catLabel(c))}</option>`)
+                    .join("")}
+                </select>
+                <button class="btn btn-secondary btn-sm" type="button" data-action="add-supply-category" title="Crear nuevo tipo de insumo">+</button>
+              </div>
             </div>
             <div class="field">
               <label class="label" for="supUnit">${esc(t("supplyForm.unitLabel"))}</label>
@@ -3500,20 +3829,34 @@
         return;
       }
 
-      const slider = target.closest("[data-measure]");
-      if (slider && orderForm) {
-        const key = slider.dataset.measure;
-        const value = Number(slider.value);
-        orderForm.values[orderForm.type][key] = value;
-        const badge = document.querySelector(`[data-value-for="${key}"]`);
-        if (badge) badge.textContent = `${Math.round(value)} cm`;
-        const min = Number(slider.min);
-        const max = Number(slider.max);
-        slider.style.setProperty("--fill", `${Math.round(((value - min) / (max - min)) * 100)}%`);
-        if (key === "estimatedCost" || key === "depositPaid") {
-          /* no aplica */
+      const measInput = target.closest("[data-measure]");
+      if (measInput && orderForm) {
+        const key = measInput.dataset.measure;
+        const value = Number(measInput.value);
+        if (isFinite(value)) {
+          orderForm.values[orderForm.type][key] = value;
+          renderOrderPreview();
         }
-        renderOrderPreview();
+        return;
+      }
+      if (target.id === "orderSupplySearch" && orderForm) {
+        orderForm.supplyQuery = target.value;
+        const sel = $("#orderSupplyPicker");
+        if (sel) {
+          const used = orderForm.supplies || [];
+          const q = normalizeSearchKey(orderForm.supplyQuery || "");
+          const avail = supplies().filter((s) => !used.some((u) => u.supplyId === s.id));
+          const filtered = q
+            ? avail.filter((s) => matchesSupplySearch(s, orderForm.supplyQuery))
+            : avail;
+          sel.innerHTML = `<option value="">${esc(q ? `${filtered.length} coincidencia(s)…` : t("orderForm.pickSupply"))}</option>` +
+            filtered
+              .map(
+                (s) =>
+                  `<option value="${esc(s.id)}">${s.code ? `[${esc(s.code)}] ` : ""}${esc(s.name)} (${s.stock} ${esc(unitLabel(s.unit))} ${esc(t("orderForm.available"))} · ${money(s.unitCost)}/${esc(unitLabel(s.unit))})</option>`
+              )
+              .join("");
+        }
         return;
       }
 
@@ -3534,7 +3877,8 @@
         return;
       }
       if (target.id === "supplyCategoryFilter") {
-        state.supplyCategory = target.value;
+        state.supplyCategory = cleanSupplyCategory(target.value || "todas") || "todas";
+        state.supplyQuery = "";
         render();
         return;
       }
@@ -3558,10 +3902,55 @@
 
     const modal = $("#modal");
     if (modal) {
-      modal.addEventListener("click", (e) => {
-        if (e.target === modal) closeModal();
+      // No cerrar al hacer clic en el backdrop para evitar pérdida accidental de datos.
+      modal.addEventListener("cancel", (e) => {
+        e.preventDefault();
+        requestCloseModal();
+      });
+      modal.addEventListener("input", (e) => {
+        if (e.target && e.target.closest("form")) modalDirty = true;
+      });
+      modal.addEventListener("change", (e) => {
+        if (e.target && e.target.closest("form")) modalDirty = true;
+        if (e.target && e.target.id === "orderStyle" && orderForm) {
+          const chosen = e.target.value;
+          orderForm.style = chosen;
+          const tpl = ((state.data && state.data.customGarmentTemplates) || []).find(
+            (x) => x.baseType === orderForm.type && normalizeSearchKey(x.name) === normalizeSearchKey(chosen)
+          );
+          if (tpl) {
+            if (tpl.values && Object.keys(tpl.values).length) {
+              Object.assign(orderForm.values[orderForm.type], tpl.values);
+            }
+            if (tpl.options && Object.keys(tpl.options).length) {
+              Object.assign(orderForm.options[orderForm.type], tpl.options);
+            }
+            if (orderForm.type === "otro") {
+              orderForm.customType = tpl.name;
+              const inp = $("#orderCustomType");
+              if (inp) inp.value = tpl.name;
+            }
+            renderOrderMeasureArea();
+          }
+          renderOrderPreview();
+          return;
+        }
+        const measInput = e.target && e.target.closest("[data-measure]");
+        if (measInput && orderForm) {
+          const min = Number(measInput.min);
+          const max = Number(measInput.max);
+          let val = Number(measInput.value);
+          if (!isFinite(val)) val = min;
+          if (isFinite(min) && val < min) val = min;
+          if (isFinite(max) && val > max) val = max;
+          val = Math.round(val * 10) / 10;
+          measInput.value = val;
+          orderForm.values[orderForm.type][measInput.dataset.measure] = val;
+          renderOrderPreview();
+        }
       });
       modal.addEventListener("close", () => {
+        modalDirty = false;
         state.currentOrderId = null;
         orderForm = null;
       });
@@ -3594,6 +3983,88 @@
       }
     });
   }
+
+  function scheduleLanDirectImageSync() {
+    // Sincronización directa en tiempo real gestionada por Cloud Firestore y Firebase Storage.
+  }
+
+  // Actualización en tiempo real desde Cloud Firestore (`onSnapshot`)
+  window.addEventListener("costura:remote-sync", (event) => {
+    const incoming = event && event.detail && event.detail.data;
+    if (incoming && typeof incoming === "object") {
+      let nextData = incoming;
+      const now = Date.now();
+      for (const [mutId, entry] of recentSupplyMutations.entries()) {
+        if (!entry || now - entry.at > RECENT_SUPPLY_GRACE_MS) {
+          recentSupplyMutations.delete(mutId);
+        }
+      }
+      if (recentSupplyMutations.size > 0 && Array.isArray(incoming.supplies)) {
+        let patchedSupplies = null;
+        let patchedCats = null;
+        const ensureSupplies = () => {
+          if (!patchedSupplies) patchedSupplies = incoming.supplies.slice();
+          return patchedSupplies;
+        };
+        const ensureCustomCat = (cat) => {
+          const cleanCat = cleanSupplyCategory(cat);
+          const normCat = supplyCategoryKey(cleanCat);
+          if (!cleanCat || !normCat || BUILTIN_SUPPLY_CATEGORIES.includes(normCat)) return;
+          const baseCats = patchedCats || (Array.isArray(incoming.customSupplyCategories) ? incoming.customSupplyCategories : []);
+          if (!baseCats.some((c) => supplyCategoryKey(c) === normCat)) {
+            patchedCats = [...baseCats, cleanCat];
+          }
+        };
+        for (const [mutId, entry] of recentSupplyMutations.entries()) {
+          const rec = entry.record;
+          if (!rec) continue;
+          const list = patchedSupplies || incoming.supplies;
+          const idx = list.findIndex((s) => s && s.id === mutId);
+          if (idx < 0) {
+            ensureSupplies().push({ ...rec });
+            ensureCustomCat(rec.category);
+          } else if (supplyCategoryKey(list[idx].category) !== supplyCategoryKey(rec.category)) {
+            const target = ensureSupplies();
+            target[idx] = {
+              ...target[idx],
+              category: rec.category,
+              code: target[idx].code || rec.code || "",
+            };
+            ensureCustomCat(rec.category);
+          }
+        }
+        if (patchedSupplies || patchedCats) {
+          nextData = {
+            ...incoming,
+            supplies: patchedSupplies || incoming.supplies,
+            customSupplyCategories: patchedCats || incoming.customSupplyCategories,
+          };
+        }
+      }
+      state.data = nextData;
+      render();
+      if (typeof refreshOrderDetail === "function") {
+        refreshOrderDetail();
+      }
+    }
+  });
+
+  // Indicador sobrio de sincronización en la nube (sin exponer datos sensibles)
+  window.addEventListener("costura:sync-state", (event) => {
+    const banner = $("#cloudSyncBanner");
+    const textEl = $("#cloudSyncBannerText");
+    if (!banner) return;
+    const active = Boolean(event && event.detail && event.detail.active);
+    if (textEl) {
+      textEl.textContent = (event && event.detail && event.detail.message) || "Sincronizando con la nube...";
+    }
+    banner.hidden = !active;
+  });
+
+  window.addEventListener("costura:sync-error", (event) => {
+    const msg = (event && event.detail && event.detail.message) || "No se pudo sincronizar con la nube.";
+    toast(`Sincronización en la nube: ${msg}`, "error");
+  });
 
   // Arranque
   window.addEventListener("error", (event) => {

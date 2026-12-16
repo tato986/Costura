@@ -98,6 +98,43 @@ svg {
 
 .icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 
+.cloud-sync-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-bottom: 1px solid var(--accent-border);
+  font-size: 13px;
+  font-weight: 600;
+}
+.cloud-sync-banner[hidden] { display: none; }
+.cloud-sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.image-lan-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.image-lan-badge.is-remote {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent-border);
+}
+
 ::selection { background: var(--accent); color: #fff; }
 
 /* Scrollbars */
@@ -1632,4 +1669,118 @@ input[type="range"]::-webkit-slider-thumb {
   .sidebar-session { padding: 6px; align-items: center; }
   .sidebar-session-info, .sidebar-logout-label { display: none; }
   .sidebar-logout-btn { padding: 8px; width: auto; }
+}
+
+@media (max-width: 640px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr auto;
+    height: 100dvh;
+  }
+  .sidebar {
+    grid-row: 2;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    border-right: 0;
+    border-top: 1px solid var(--border);
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .brand, .sidebar-note, .version, .theme-toggle {
+    display: none;
+  }
+  .nav {
+    flex-direction: row;
+    flex: 1;
+    justify-content: space-around;
+    gap: 2px;
+  }
+  .nav-item {
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 6px;
+    border-radius: 8px;
+    min-width: 44px;
+  }
+  .nav-item.is-active::before {
+    display: none;
+  }
+  .nav-badge {
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    margin-left: 0;
+    min-width: 16px;
+    height: 16px;
+    font-size: 10px;
+    padding: 0 4px;
+  }
+  .sidebar-foot {
+    margin-top: 0;
+    flex-direction: row;
+    align-items: center;
+  }
+  .sidebar-session {
+    padding: 0;
+    background: transparent;
+    border: 0;
+  }
+  .main {
+    grid-row: 1;
+  }
+  .page {
+    padding: 16px 14px 28px;
+  }
+  .stat-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .page-title {
+    font-size: 21px;
+  }
+  .toast-wrap {
+    left: 12px;
+    right: 12px;
+    bottom: 72px;
+    max-width: none;
+  }
+}
+
+
+/* ── Medidas numéricas, aviso de proporciones y búsqueda rápida ── */
+.measure-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.measure-num-input {
+  width: 100%;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.measure-unit {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 22px;
+}
+.proportion-warn {
+  margin: 6px 0 2px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  text-align: center;
+}
+.order-supply-search-wrap {
+  margin-bottom: 8px;
+}
+.preset-custom {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.preset-save {
+  border-style: dashed;
 }

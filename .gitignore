@@ -31,6 +31,7 @@ datos/
 *.jks
 *.keystore
 *.mobileprovision
+*.apk
 
 # Android / Gradle / IDE
 /android-app/.gradle/
@@ -38,5 +39,17 @@ datos/
 /android-app/app/build/
 /android-app/local.properties
 .idea/
+.vs/
 .DS_Store
 Thumbs.db
+
+# Documentación y notas (.md)
+*.md
+
+# Scripts de compilación locales y binarios generados
+*.bat
+*.exe
+*.msix
+*.msi
+repomix-output.xml
+APK)

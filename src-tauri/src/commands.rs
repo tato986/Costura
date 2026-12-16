@@ -1,4 +1,3 @@
-use crate::image_cache::{CachedImageEntry, ImageCacheStats, ImageDiskCache};
 use crate::model::*;
 use crate::store::BackupInfo;
 use crate::xlsx::{write_accounting_xlsx, AccountingMonthSummary};
@@ -33,8 +32,8 @@ pub struct SessionStatusDto {
     pub cloud_configured: bool,
 }
 
-pub fn resolve_initial_session_auth(data: &mut AppData) -> SessionAuthState {
-    if let Ok(Some(raw)) = read_keyring_secret(KEYRING_SERVICE, KEYRING_USER) {
+pub fn resolve_initial_session_auth(store: &crate::store::Store, data: &mut AppData) -> SessionAuthState {
+    if let Ok(Some(raw)) = read_session_secret(store, KEYRING_SERVICE, KEYRING_USER) {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(uid) = parsed
                 .get("uid")
@@ -67,6 +66,35 @@ pub fn ensure_session_authorized(app: &AppState) -> Result<(), String> {
         _ => Err(
             "No autorizado: debes iniciar sesión o activar el modo local sin conexión para acceder a los datos del taller."
                 .to_string(),
+        ),
+    }
+}
+
+/// Control estricto tipo RLS por `uid` (ISO/IEC 27001 / 27017):
+/// Si hay una sesión autenticada, rechaza cualquier operación cuyo `requested_uid`
+/// sea distinto al `uid` autenticado.
+pub fn enforce_tenant_uid(app: &AppState, requested_uid: Option<&str>) -> Result<String, String> {
+    ensure_session_authorized(app)?;
+    match &app.session_auth {
+        SessionAuthState::Authenticated { uid, .. } => {
+            let auth_uid = uid.trim();
+            if let Some(req) = requested_uid.map(str::trim).filter(|s| !s.is_empty()) {
+                if req != auth_uid {
+                    return Err(
+                        "Acceso denegado (RLS): el UID solicitado no coincide con la sesión autenticada."
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(auth_uid.to_string())
+        }
+        SessionAuthState::OfflineLocalAuthorized => Ok(requested_uid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PENDIENTE_UID_FIREBASE")
+            .to_string()),
+        SessionAuthState::Unauthenticated => Err(
+            "No autorizado: inicia sesión para acceder a los datos del taller.".to_string(),
         ),
     }
 }
@@ -202,6 +230,13 @@ pub fn dismiss_warning(state: Db<'_>) -> Result<(), String> {
 pub fn save_customer(state: Db<'_>, input: CustomerInput) -> Result<AppData, String> {
     let (_, data) = mutate(&state, |app| {
         let customer = normalize_customer(&input)?;
+        crate::model::validate_customer_unique(
+            &app.data.customers,
+            input.id.as_deref(),
+            &customer.full_name,
+            &customer.phone,
+            &customer.email,
+        )?;
         match input.id.as_deref().filter(|id| !id.is_empty()) {
             Some(id) => {
                 let existing = app
@@ -396,6 +431,9 @@ pub fn save_order(state: Db<'_>, input: OrderInput) -> Result<AppData, String> {
                     existing.due_date = order.due_date;
                     existing.supplies = order.supplies.clone();
                     existing.images = order.images;
+                    existing.local_images = order.local_images;
+                    existing.has_local_images = !existing.local_images.is_empty();
+                    existing.local_images_count = existing.local_images.len() as u32;
                     existing.revision = next_revision;
                     existing.updated_at = now_iso();
 
@@ -671,6 +709,24 @@ pub fn delete_reminder(state: Db<'_>, id: String) -> Result<AppData, String> {
 pub fn save_supply(state: Db<'_>, input: SupplyInput) -> Result<AppData, String> {
     let (_, data) = mutate(&state, |app| {
         let supply = normalize_supply(&input)?;
+        if !crate::model::is_valid_category(&supply.category) {
+            let norm_cat = crate::model::normalize_key(&supply.category);
+            if !app
+                .data
+                .custom_supply_categories
+                .iter()
+                .any(|c| crate::model::normalize_key(c) == norm_cat)
+            {
+                app.data
+                    .custom_supply_categories
+                    .push(supply.category.clone());
+            }
+        }
+        crate::model::validate_supply_unique(
+            &app.data.supplies,
+            input.id.as_deref(),
+            &supply.code,
+        )?;
         match input.id.as_deref().filter(|id| !id.is_empty()) {
             Some(id) => {
                 let index = app
@@ -684,14 +740,27 @@ pub fn save_supply(state: Db<'_>, input: SupplyInput) -> Result<AppData, String>
                     let existing = &mut app.data.supplies[index];
                     let delta = supply.stock - existing.stock;
                     let supply_id = existing.id.clone();
+                    existing.code = supply.code;
                     existing.name = supply.name;
                     existing.category = supply.category;
                     existing.unit = supply.unit;
                     existing.stock = supply.stock;
                     existing.min_stock = supply.min_stock;
+                    if input.reference_stock.is_some() {
+                        existing.reference_stock = supply.reference_stock;
+                    } else if existing.reference_stock <= 0.0 || supply.stock > existing.reference_stock {
+                        existing.reference_stock = supply.stock.max(0.0);
+                    }
+                    if let Some(deplete) = input.deplete_without_alert {
+                        existing.deplete_without_alert = deplete;
+                    }
+                    if let Some(rem) = input.buy_reminder_enabled {
+                        existing.buy_reminder_enabled = rem;
+                    }
                     existing.unit_cost = supply.unit_cost;
                     existing.supplier = supply.supplier;
                     existing.notes = supply.notes;
+                    existing.updated_at = now_iso();
                     (delta, supply_id)
                 };
 
@@ -789,6 +858,12 @@ pub fn add_supply_stock(
             .find(|s| s.id == id)
             .ok_or_else(|| "El insumo ya no existe.".to_string())?;
         supply.stock = round_money(supply.stock + quantity);
+        if supply.stock > supply.reference_stock {
+            supply.reference_stock = supply.stock;
+        }
+        // Al reabastecer un insumo, se reactivan las alertas automáticamente
+        supply.deplete_without_alert = false;
+        supply.updated_at = now_iso();
         let reason = reason
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
@@ -872,9 +947,7 @@ pub fn get_firestore_export_preview(
     uid: Option<String>,
 ) -> Result<FirestoreWorkshopSnapshot, String> {
     let guard = lock_authorized(&state)?;
-    let target_uid = uid
-        .or_else(|| guard.data.firebase.active_uid.clone())
-        .unwrap_or_else(|| "PENDIENTE_UID_FIREBASE".to_string());
+    let target_uid = enforce_tenant_uid(&guard, uid.as_deref())?;
     Ok(guard.data.to_firestore_snapshot(&target_uid))
 }
 
@@ -884,10 +957,7 @@ pub fn get_firestore_materialized_snapshot(
     uid: Option<String>,
 ) -> Result<FirestoreWorkshopSnapshot, String> {
     let guard = lock_authorized(&state)?;
-    let target_uid = uid
-        .filter(|u| !u.trim().is_empty())
-        .or_else(|| guard.data.firebase.active_uid.clone())
-        .unwrap_or_else(|| "PENDIENTE_UID_FIREBASE".to_string());
+    let target_uid = enforce_tenant_uid(&guard, uid.as_deref())?;
     Ok(guard.data.to_materialized_firestore_snapshot(&target_uid))
 }
 
@@ -925,7 +995,15 @@ fn open_system_browser(url: &str) -> Result<(), String> {
         .spawn();
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    let status = std::process::Command::new("am")
+        .args(["start", "-a", "android.intent.action.VIEW", "-d", url])
+        .spawn();
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_os = "android")
+    ))]
     let status = std::process::Command::new("xdg-open").arg(url).spawn();
 
     status
@@ -1066,11 +1144,12 @@ pub async fn google_oauth_desktop_login(state: Db<'_>) -> Result<String, String>
     .map_err(|e| format!("Error interno al esperar respuesta de Google: {e}"))?
 }
 
-// ────────────────────────────── Custodia de Sesión en SO (ISO/IEC 27002 5.17 — keyring) ──────────────────────────────
+// ────────────────────────────── Custodia de Sesión en SO (ISO/IEC 27002 5.17 — keyring + Android sandbox) ──────────────────────────────
 
 pub const KEYRING_SERVICE: &str = "JLRDev.TallerCostura";
 pub const KEYRING_USER: &str = "firebase_session_token";
 
+#[cfg(not(target_os = "android"))]
 pub fn save_keyring_secret(service: &str, user: &str, secret: &str) -> Result<(), String> {
     let entry = keyring::Entry::new(service, user)
         .map_err(|e| format!("No se pudo acceder al llavero del sistema ({service}): {e}"))?;
@@ -1079,6 +1158,7 @@ pub fn save_keyring_secret(service: &str, user: &str, secret: &str) -> Result<()
         .map_err(|e| format!("No se pudo guardar la credencial en el llavero del sistema: {e}"))
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn read_keyring_secret(service: &str, user: &str) -> Result<Option<String>, String> {
     let entry = keyring::Entry::new(service, user)
         .map_err(|e| format!("No se pudo acceder al llavero del sistema ({service}): {e}"))?;
@@ -1089,12 +1169,86 @@ pub fn read_keyring_secret(service: &str, user: &str) -> Result<Option<String>, 
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn delete_keyring_secret(service: &str, user: &str) -> Result<(), String> {
     let entry = keyring::Entry::new(service, user)
         .map_err(|e| format!("No se pudo acceder al llavero del sistema ({service}): {e}"))?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("No se pudo eliminar la credencial del llavero: {e}")),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_secret_path(store: &crate::store::Store, user: &str) -> std::path::PathBuf {
+    let safe: String = user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    store.dir().join(format!(".session_{safe}.json"))
+}
+
+pub fn save_session_secret(
+    store: &crate::store::Store,
+    service: &str,
+    user: &str,
+    secret: &str,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = store;
+        save_keyring_secret(service, user, secret)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = service;
+        let path = android_secret_path(store, user);
+        std::fs::write(&path, secret.as_bytes())
+            .map_err(|e| format!("No se pudo guardar la sesión segura en Android: {e}"))
+    }
+}
+
+pub fn read_session_secret(
+    store: &crate::store::Store,
+    service: &str,
+    user: &str,
+) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = store;
+        read_keyring_secret(service, user)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = service;
+        let path = android_secret_path(store, user);
+        if !path.exists() {
+            return Ok(None);
+        }
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| format!("No se pudo leer la sesión segura en Android: {e}"))
+    }
+}
+
+pub fn delete_session_secret(
+    store: &crate::store::Store,
+    service: &str,
+    user: &str,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = store;
+        delete_keyring_secret(service, user)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = service;
+        let path = android_secret_path(store, user);
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(())
     }
 }
 
@@ -1127,7 +1281,7 @@ pub fn apply_save_secure_session_token(
     })
     .to_string();
 
-    let _ = save_keyring_secret(keyring_service, keyring_user, &payload);
+    let _ = save_session_secret(&app.store, keyring_service, keyring_user, &payload);
 
     app.session_auth = SessionAuthState::Authenticated {
         uid: clean_uid.clone(),
@@ -1160,8 +1314,9 @@ pub fn save_secure_session_token(
 }
 
 #[tauri::command]
-pub fn get_secure_session_token() -> Result<Option<String>, String> {
-    Ok(read_keyring_secret(KEYRING_SERVICE, KEYRING_USER).unwrap_or(None))
+pub fn get_secure_session_token(state: Db<'_>) -> Result<Option<String>, String> {
+    let guard = lock(&state)?;
+    Ok(read_session_secret(&guard.store, KEYRING_SERVICE, KEYRING_USER).unwrap_or(None))
 }
 
 pub fn apply_clear_secure_session_token(
@@ -1169,7 +1324,7 @@ pub fn apply_clear_secure_session_token(
     keyring_service: &str,
     keyring_user: &str,
 ) -> Result<SessionStatusDto, String> {
-    let _ = delete_keyring_secret(keyring_service, keyring_user);
+    let _ = delete_session_secret(&app.store, keyring_service, keyring_user);
     app.session_auth = SessionAuthState::Unauthenticated;
     app.data.firebase.active_uid = None;
     app.store
@@ -1191,11 +1346,52 @@ pub fn sync_mirror_state(state: Db<'_>, incoming: AppData) -> Result<AppData, St
     let (_, data) = mutate(&state, |app| {
         let current_fb = app.data.firebase.clone();
         let current_backup_dir = app.data.settings.backup_dir.clone();
+        let prev_templates = app.data.custom_garment_templates.clone();
+        let prev_supply_cats = app.data.custom_supply_categories.clone();
+        let prev_supplies = app.data.supplies.clone();
+        let prev_local_imgs: std::collections::HashMap<String, Vec<String>> = app
+            .data
+            .orders
+            .iter()
+            .filter(|o| !o.local_images.is_empty())
+            .map(|o| (o.id.clone(), o.local_images.clone()))
+            .collect();
         app.data = incoming;
         app.data.version = DATA_VERSION;
         app.data.firebase = current_fb;
         if app.data.settings.backup_dir.is_empty() && !current_backup_dir.is_empty() {
             app.data.settings.backup_dir = current_backup_dir;
+        }
+        if app.data.custom_garment_templates.is_empty() && !prev_templates.is_empty() {
+            app.data.custom_garment_templates = prev_templates;
+        }
+        if app.data.custom_supply_categories.is_empty() && !prev_supply_cats.is_empty() {
+            app.data.custom_supply_categories = prev_supply_cats;
+        }
+        crate::model::merge_incoming_supplies(&prev_supplies, &mut app.data.supplies, chrono::Utc::now());
+        for s in &app.data.supplies {
+            if !crate::model::is_valid_category(&s.category) {
+                let norm = crate::model::normalize_key(&s.category);
+                if !norm.is_empty()
+                    && !app
+                        .data
+                        .custom_supply_categories
+                        .iter()
+                        .any(|c| crate::model::normalize_key(c) == norm)
+                {
+                    app.data.custom_supply_categories.push(s.category.clone());
+                }
+            }
+        }
+        // Preservar referencias a imágenes locales de PC al fusionar estado remoto
+        for o in &mut app.data.orders {
+            if o.local_images.is_empty() {
+                if let Some(local) = prev_local_imgs.get(&o.id) {
+                    o.local_images = local.clone();
+                    o.has_local_images = !o.local_images.is_empty();
+                    o.local_images_count = o.local_images.len() as u32;
+                }
+            }
         }
         Ok(())
     })?;
@@ -1243,46 +1439,53 @@ pub fn export_accounting_xlsx(
     })
 }
 
-// ────────────────────────────── Caché Local de Imágenes LRU (150 MB / 85 % = 127.5 MB) ──────────────────────────────
+// ────────────────────────────── Alertas Operativas ──────────────────────────────
 
 #[tauri::command]
-pub fn cache_order_image(
+pub fn get_operational_alerts(state: Db<'_>) -> Result<Vec<crate::alerts::OperationalAlert>, String> {
+    let guard = lock_authorized(&state)?;
+    let today = chrono::Local::now().date_naive();
+    Ok(crate::alerts::evaluate_operational_alerts(&guard.data, today))
+}
+
+#[tauri::command]
+pub fn set_supply_deplete_mode(
     state: Db<'_>,
-    order_id: String,
-    image_id: String,
-    payload: String,
-    pending_upload: bool,
-) -> Result<(CachedImageEntry, ImageCacheStats), String> {
-    let guard = lock_authorized(&state)?;
-    let cache = ImageDiskCache::new(guard.store.dir())?;
-    cache.put_image(&order_id, &image_id, payload.as_bytes(), pending_upload, None)
+    id: String,
+    deplete_without_alert: bool,
+) -> Result<AppData, String> {
+    let (_, data) = mutate(&state, |app| {
+        let supply = app
+            .data
+            .supplies
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "El insumo ya no existe.".to_string())?;
+        supply.deplete_without_alert = deplete_without_alert;
+        supply.updated_at = now_iso();
+        Ok(())
+    })?;
+    Ok(data)
 }
 
 #[tauri::command]
-pub fn mark_cached_image_uploaded(
+pub fn set_supply_buy_reminder(
     state: Db<'_>,
-    order_id: String,
-    image_id: String,
-) -> Result<ImageCacheStats, String> {
-    let guard = lock_authorized(&state)?;
-    let cache = ImageDiskCache::new(guard.store.dir())?;
-    let _ = cache.touch_image(&order_id, &image_id, None)?;
-    let _ = cache.mark_uploaded(&order_id, &image_id)?;
-    Ok(cache.stats())
-}
-
-#[tauri::command]
-pub fn get_image_cache_stats(state: Db<'_>) -> Result<ImageCacheStats, String> {
-    let guard = lock_authorized(&state)?;
-    let cache = ImageDiskCache::new(guard.store.dir())?;
-    Ok(cache.stats())
-}
-
-#[tauri::command]
-pub fn purge_image_cache_lru(state: Db<'_>) -> Result<ImageCacheStats, String> {
-    let guard = lock_authorized(&state)?;
-    let cache = ImageDiskCache::new(guard.store.dir())?;
-    cache.purge_if_needed()
+    id: String,
+    enabled: bool,
+) -> Result<AppData, String> {
+    let (_, data) = mutate(&state, |app| {
+        let supply = app
+            .data
+            .supplies
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "El insumo ya no existe.".to_string())?;
+        supply.buy_reminder_enabled = enabled;
+        supply.updated_at = now_iso();
+        Ok(())
+    })?;
+    Ok(data)
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1433,17 +1636,28 @@ pub fn open_folder(state: Db<'_>, which: String) -> Result<(), String> {
     };
     drop(guard);
 
-    #[cfg(target_os = "windows")]
-    let mut cmd = std::process::Command::new("explorer");
-    #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("open");
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "android")]
+    {
+        return Err(format!(
+            "En Android los archivos se guardan dentro del almacenamiento seguro de la app: {}",
+            path.display()
+        ));
+    }
 
-    cmd.arg(path)
-        .spawn()
-        .map_err(|e| format!("No se pudo abrir la carpeta: {e}"))?;
-    Ok(())
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(target_os = "windows")]
+        let mut cmd = std::process::Command::new("explorer");
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let mut cmd = std::process::Command::new("xdg-open");
+
+        cmd.arg(path)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir la carpeta: {e}"))?;
+        Ok(())
+    }
 }
 
 // ────────────────────────────── Mantenimiento ──────────────────────────────
@@ -1891,11 +2105,15 @@ pub fn demo_data() -> AppData {
         supplies: vec![
             Supply {
                 id: "s1".into(),
+                code: "TEL-001".into(),
                 name: "Tela de algodón".into(),
                 category: "tela".into(),
                 unit: "yarda".into(),
                 stock: 15.0,
                 min_stock: 5.0,
+                reference_stock: 15.0,
+                deplete_without_alert: false,
+                buy_reminder_enabled: false,
                 unit_cost: 8.5,
                 supplier: "Mercería del centro".into(),
                 notes: "Tela blanca 100% algodón".into(),
@@ -1904,11 +2122,15 @@ pub fn demo_data() -> AppData {
             },
             Supply {
                 id: "s2".into(),
+                code: "HIL-001".into(),
                 name: "Hilo de polyester".into(),
                 category: "hilo".into(),
                 unit: "cono".into(),
                 stock: 10.0,
                 min_stock: 3.0,
+                reference_stock: 10.0,
+                deplete_without_alert: false,
+                buy_reminder_enabled: false,
                 unit_cost: 2.0,
                 supplier: "Proveedor textil".into(),
                 notes: "Cono negro 40/3".into(),
@@ -1929,9 +2151,172 @@ pub fn demo_data() -> AppData {
             },
         ],
         audit_log: Vec::new(),
+        custom_garment_templates: Vec::new(),
+        custom_supply_categories: Vec::new(),
     };
     demo.refresh_customer_aggregates();
     demo
+}
+
+// ────────────── Catálogos extensibles (Tipos de insumo y Moldes) ──────────────
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GarmentTemplateInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub base_type: String,
+    pub style_name: String,
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, String>,
+}
+
+#[tauri::command]
+pub fn add_supply_category(state: Db<'_>, name: String) -> Result<AppData, String> {
+    let (_, data) = mutate(&state, |app| {
+        let normalized = crate::model::normalize_supply_category(&name)?;
+        crate::model::validate_supply_category_unique(
+            &app.data.custom_supply_categories,
+            &normalized,
+        )?;
+        app.data.custom_supply_categories.push(normalized);
+        Ok(())
+    })?;
+    Ok(data)
+}
+
+#[tauri::command]
+pub fn delete_supply_category(state: Db<'_>, name: String) -> Result<AppData, String> {
+    let (_, data) = mutate(&state, |app| {
+        let norm = crate::model::normalize_key(&name);
+        app.data
+            .custom_supply_categories
+            .retain(|c| crate::model::normalize_key(c) != norm);
+        Ok(())
+    })?;
+    Ok(data)
+}
+
+#[tauri::command]
+pub fn save_garment_template(
+    state: Db<'_>,
+    input: GarmentTemplateInput,
+) -> Result<AppData, String> {
+    let (_, data) = mutate(&state, |app| {
+        let name = input.name.trim().to_string();
+        if name.chars().count() > 80 {
+            return Err("El nombre del molde es demasiado largo.".into());
+        }
+        let base_type = input.base_type.trim().to_lowercase();
+        if !crate::model::is_valid_garment(&base_type) {
+            return Err("El tipo base de prenda no es válido.".into());
+        }
+        crate::model::validate_garment_template_unique(
+            &app.data.custom_garment_templates,
+            input.id.as_deref(),
+            &base_type,
+            &name,
+        )?;
+        let now = now_iso();
+        match input.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let existing = app
+                    .data
+                    .custom_garment_templates
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .ok_or_else(|| "El molde ya no existe.".to_string())?;
+                existing.name = name;
+                existing.base_type = base_type;
+                existing.style_name = input.style_name.trim().to_string();
+                existing.values = input.values;
+                existing.options = input.options;
+                existing.updated_at = now;
+            }
+            None => {
+                app.data
+                    .custom_garment_templates
+                    .push(crate::model::CustomGarmentTemplate {
+                        id: new_id(),
+                        name,
+                        base_type,
+                        style_name: input.style_name.trim().to_string(),
+                        values: input.values,
+                        options: input.options,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    });
+            }
+        }
+        Ok(())
+    })?;
+    Ok(data)
+}
+
+#[tauri::command]
+pub fn delete_garment_template(state: Db<'_>, id: String) -> Result<AppData, String> {
+    let (_, data) = mutate(&state, |app| {
+        app.data.custom_garment_templates.retain(|t| t.id != id);
+        Ok(())
+    })?;
+    Ok(data)
+}
+
+// ────────────── Imágenes locales de pedidos (exclusivo PC) ──────────────
+
+#[tauri::command]
+pub fn is_desktop_platform() -> bool {
+    !cfg!(target_os = "android")
+}
+
+#[tauri::command]
+pub fn save_order_local_image(state: Db<'_>, data_url: String) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (state, data_url);
+        return Err("Las imágenes de referencia de pedidos solo están disponibles en PC.".into());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let app = state
+            .lock()
+            .map_err(|_| "No se pudo acceder al estado local.".to_string())?;
+        app.store.save_local_order_image(&data_url)
+    }
+}
+
+#[tauri::command]
+pub fn read_order_local_image(state: Db<'_>, rel_name: String) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (state, rel_name);
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let app = state
+            .lock()
+            .map_err(|_| "No se pudo acceder al estado local.".to_string())?;
+        app.store.read_local_order_image(&rel_name)
+    }
+}
+
+#[tauri::command]
+pub fn delete_order_local_image(state: Db<'_>, rel_name: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (state, rel_name);
+        return Err("Las imágenes de referencia de pedidos solo están disponibles en PC.".into());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let app = state
+            .lock()
+            .map_err(|_| "No se pudo acceder al estado local.".to_string())?;
+        app.store.delete_local_order_image(&rel_name)
+    }
 }
 
 #[cfg(test)]
@@ -2170,6 +2555,39 @@ mod tests {
 
         let keyring_after = read_keyring_secret(KEYRING_SERVICE, test_user).unwrap();
         assert!(keyring_after.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rls_rechaza_uid_distinto_al_de_la_sesion_autenticada() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join(format!("cmd-rls-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone()).unwrap();
+        let data = demo_data();
+        let app = AppState {
+            store,
+            data,
+            warning: None,
+            session_auth: SessionAuthState::Authenticated {
+                uid: "uid_propietario_real".into(),
+                email: Some("dueno@taller.sv".into()),
+            },
+        };
+
+        assert_eq!(
+            enforce_tenant_uid(&app, None).unwrap(),
+            "uid_propietario_real"
+        );
+        assert_eq!(
+            enforce_tenant_uid(&app, Some("uid_propietario_real")).unwrap(),
+            "uid_propietario_real"
+        );
+        let err = enforce_tenant_uid(&app, Some("uid_atacante_ajeno"));
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("RLS"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

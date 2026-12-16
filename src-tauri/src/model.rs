@@ -209,6 +209,19 @@ impl FirebaseConnectionSlots {
 
 // ────────────────────────────── Datos Globales ──────────────────────────────
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomGarmentTemplate {
+    pub id: String,
+    pub name: String,
+    pub base_type: String,
+    pub style_name: String,
+    pub values: BTreeMap<String, f64>,
+    pub options: BTreeMap<String, String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppData {
@@ -221,6 +234,8 @@ pub struct AppData {
     pub supplies: Vec<Supply>,
     pub movements: Vec<SupplyMovement>,
     pub audit_log: Vec<AuditEvent>,
+    pub custom_garment_templates: Vec<CustomGarmentTemplate>,
+    pub custom_supply_categories: Vec<String>,
 }
 
 impl Default for AppData {
@@ -235,6 +250,8 @@ impl Default for AppData {
             supplies: Vec::new(),
             movements: Vec::new(),
             audit_log: Vec::new(),
+            custom_garment_templates: Vec::new(),
+            custom_supply_categories: Vec::new(),
         }
     }
 }
@@ -305,6 +322,60 @@ pub struct OrderImageMeta {
     pub size_bytes: u64,
 }
 
+fn deserialize_order_images_compat<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawImageItem {
+        Url(String),
+        Meta {
+            #[serde(default, rename = "downloadUrl")]
+            download_url: String,
+            #[serde(default, rename = "url")]
+            url: String,
+            #[serde(default, rename = "storagePath")]
+            storage_path: String,
+        },
+        Other(serde_json::Value),
+    }
+
+    let raw_opt: Option<Vec<RawImageItem>> = Option::deserialize(deserializer)?;
+    let Some(items) = raw_opt else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            RawImageItem::Url(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+            RawImageItem::Meta {
+                download_url,
+                url,
+                storage_path,
+            } => {
+                let candidate = if !download_url.trim().is_empty() {
+                    download_url.trim()
+                } else if !url.trim().is_empty() {
+                    url.trim()
+                } else {
+                    storage_path.trim()
+                };
+                if !candidate.is_empty() && !candidate.starts_with("lan://") {
+                    out.push(candidate.to_string());
+                }
+            }
+            RawImageItem::Other(_) => {}
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Order {
@@ -327,8 +398,18 @@ pub struct Order {
     pub updated_at: String,
     pub notes: Vec<OrderNote>,
     pub supplies: Vec<SupplyUsage>,
+    #[serde(default, deserialize_with = "deserialize_order_images_compat")]
     pub images: Vec<String>,
     pub storage_images: Vec<OrderImageMeta>,
+    /// Nombres de archivo relativos en `order_images/` (solo PC, nunca se suben a la nube).
+    #[serde(default)]
+    pub local_images: Vec<String>,
+    /// Metadato ligero sincronizable: indica si existen fotos de referencia en la PC.
+    #[serde(default)]
+    pub has_local_images: bool,
+    /// Metadato ligero sincronizable: cantidad de fotos de referencia en la PC.
+    #[serde(default)]
+    pub local_images_count: u32,
 }
 
 impl Default for Order {
@@ -355,6 +436,9 @@ impl Default for Order {
             supplies: Vec::new(),
             images: Vec::new(),
             storage_images: Vec::new(),
+            local_images: Vec::new(),
+            has_local_images: false,
+            local_images_count: 0,
         }
     }
 }
@@ -411,11 +495,15 @@ impl Default for Reminder {
 #[serde(rename_all = "camelCase", default)]
 pub struct Supply {
     pub id: String,
+    pub code: String,
     pub name: String,
     pub category: String,
     pub unit: String,
     pub stock: f64,
     pub min_stock: f64,
+    pub reference_stock: f64,
+    pub deplete_without_alert: bool,
+    pub buy_reminder_enabled: bool,
     pub unit_cost: f64,
     pub supplier: String,
     pub notes: String,
@@ -427,11 +515,15 @@ impl Default for Supply {
     fn default() -> Self {
         Self {
             id: String::new(),
+            code: String::new(),
             name: String::new(),
             category: "tela".to_string(),
             unit: "yarda".to_string(),
             stock: 0.0,
             min_stock: 0.0,
+            reference_stock: 0.0,
+            deplete_without_alert: false,
+            buy_reminder_enabled: false,
             unit_cost: 0.0,
             supplier: String::new(),
             notes: String::new(),
@@ -573,6 +665,32 @@ pub struct FirestoreCollectionsPayload {
     pub auditoria: Vec<AuditEvent>,
 }
 
+/// Sanitiza una referencia de imagen de pedido para sincronización con Firestore y Android:
+/// - Nunca permite rutas absolutas de Windows (`C:\...`, `\\...`).
+/// - Permite URLs HTTPS de Firebase Storage (`https://firebasestorage.googleapis.com/...`) y `data:` URLs locales.
+pub fn sanitize_order_image_ref(_order_id: &str, _idx: usize, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let is_windows_abs = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
+    let is_unc_path = trimmed.starts_with("\\\\");
+
+    if is_windows_abs || is_unc_path || lower.starts_with("lan://") {
+        return None;
+    }
+
+    if lower.starts_with("https://") || lower.starts_with("http://127.0.0.1") || lower.starts_with("data:") {
+        return Some(trimmed.to_string());
+    }
+
+    None
+}
+
 impl AppData {
     /// Recalcula los saldos por cobrar (`pending_balance`) y el conteo de pedidos activos (`active_orders_count`)
     /// para todos los clientes (equivalente local al `FieldValue.increment` conmutativo en Firestore).
@@ -622,12 +740,31 @@ impl AppData {
         } else {
             uid.trim()
         };
+        let sanitized_orders: Vec<Order> = self
+            .orders
+            .iter()
+            .cloned()
+            .map(|mut o| {
+                // Política cero-Storage / cero-base64: solo metadatos ligeros en Firestore.
+                let count = if !o.local_images.is_empty() {
+                    o.local_images.len() as u32
+                } else {
+                    o.local_images_count
+                };
+                o.local_images_count = count;
+                o.has_local_images = count > 0 || o.has_local_images;
+                o.images.clear();
+                o.storage_images.clear();
+                o.local_images.clear();
+                o
+            })
+            .collect();
         FirestoreWorkshopSnapshot {
             root_path: format!("/talleres/{safe_uid}"),
             workshop_doc: FirestoreWorkshopDoc::from(&self.settings),
             collections: FirestoreCollectionsPayload {
                 clientes: self.customers.clone(),
-                pedidos: self.orders.clone(),
+                pedidos: sanitized_orders,
                 insumos: self.supplies.clone(),
                 movimientos: self.movements.clone(),
                 agenda: self.reminders.clone(),
@@ -663,11 +800,15 @@ impl AppData {
         if snap.collections.insumos.is_empty() {
             snap.collections.insumos.push(Supply {
                 id: "ins_inicial_taller".to_string(),
+                code: String::new(),
                 name: "Hilo poliéster base".to_string(),
                 category: "hilo".to_string(),
                 unit: "cono".to_string(),
                 stock: 1.0,
                 min_stock: 1.0,
+                reference_stock: 1.0,
+                deplete_without_alert: false,
+                buy_reminder_enabled: false,
                 unit_cost: 0.0,
                 supplier: "Inventario inicial".to_string(),
                 notes: "Insumo base para materializar la tabla insumos.".to_string(),
@@ -715,6 +856,9 @@ impl AppData {
                 supplies: Vec::new(),
                 images: Vec::new(),
                 storage_images: Vec::new(),
+                local_images: Vec::new(),
+                has_local_images: false,
+                local_images_count: 0,
             });
         }
 
@@ -814,6 +958,7 @@ pub struct OrderInput {
     pub initial_note: String,
     pub supplies: Vec<SupplyUsage>,
     pub images: Vec<String>,
+    pub local_images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -833,11 +978,16 @@ pub struct ReminderInput {
 #[serde(rename_all = "camelCase", default)]
 pub struct SupplyInput {
     pub id: Option<String>,
+    #[serde(default)]
+    pub code: String,
     pub name: String,
     pub category: String,
     pub unit: String,
     pub stock: f64,
     pub min_stock: f64,
+    pub reference_stock: Option<f64>,
+    pub deplete_without_alert: Option<bool>,
+    pub buy_reminder_enabled: Option<bool>,
     pub unit_cost: f64,
     pub supplier: String,
     pub notes: String,
@@ -859,6 +1009,108 @@ pub fn is_valid_priority(value: &str) -> bool {
 
 pub fn is_valid_category(value: &str) -> bool {
     SUPPLY_CATEGORIES.contains(&value)
+}
+
+/// Normaliza una categoría de insumo: elimina prefijos internos `cat.`, colapsa espacios,
+/// valida longitud y mapea categorías integradas (sin tildes/mayúsculas) a su clave canónica.
+pub fn normalize_supply_category(raw: &str) -> Result<String, String> {
+    let mut cleaned = clean(raw);
+    while cleaned
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cat."))
+    {
+        cleaned = clean(&cleaned[4..]);
+    }
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Err("La categoría del insumo no es válida.".into());
+    }
+    if collapsed.chars().count() > 60 {
+        return Err("El nombre del tipo de insumo es demasiado largo.".into());
+    }
+    let norm = normalize_key(&collapsed);
+    for built_in in SUPPLY_CATEGORIES {
+        if normalize_key(built_in) == norm {
+            return Ok(built_in.to_string());
+        }
+    }
+    Ok(collapsed)
+}
+
+fn is_timestamp_newer(local_ts: &str, incoming_ts: &str) -> bool {
+    let local = local_ts.trim();
+    let incoming = incoming_ts.trim();
+    if local.is_empty() {
+        return false;
+    }
+    if incoming.is_empty() {
+        return true;
+    }
+    match (
+        chrono::DateTime::parse_from_rfc3339(local),
+        chrono::DateTime::parse_from_rfc3339(incoming),
+    ) {
+        (Ok(l), Ok(r)) => l > r,
+        _ => local > incoming,
+    }
+}
+
+const RECENT_LOCAL_SUPPLY_GRACE_SECS: i64 = 15;
+
+fn is_recently_updated(ts: &str, now_utc: chrono::DateTime<chrono::Utc>) -> bool {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match chrono::DateTime::parse_from_rfc3339(trimmed) {
+        Ok(parsed) => {
+            let age = now_utc.signed_duration_since(parsed.with_timezone(&chrono::Utc));
+            age.num_seconds() >= -5 && age.num_seconds() <= RECENT_LOCAL_SUPPLY_GRACE_SECS
+        }
+        Err(_) => false,
+    }
+}
+
+/// Fusiona insumos entrantes desde sincronización remota preservando:
+/// 1) ediciones locales más recientes (`updated_at`),
+/// 2) insumos locales recién creados/editados dentro de la ventana de gracia aún ausentes en el remoto,
+/// 3) normalización de `category` (sin prefijo `cat.`) y preservación de `code` si el remoto no lo trae.
+pub fn merge_incoming_supplies(
+    prev: &[Supply],
+    incoming: &mut Vec<Supply>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) {
+    let prev_by_id: std::collections::HashMap<&str, &Supply> =
+        prev.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut incoming_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(incoming.len());
+
+    for inc in incoming.iter_mut() {
+        incoming_ids.insert(inc.id.clone());
+        inc.category = normalize_supply_category(&inc.category).unwrap_or_else(|_| "otro".into());
+        if let Some(local) = prev_by_id.get(inc.id.as_str()) {
+            if is_timestamp_newer(&local.updated_at, &inc.updated_at) {
+                let mut preserved = (*local).clone();
+                preserved.category =
+                    normalize_supply_category(&preserved.category).unwrap_or_else(|_| "otro".into());
+                *inc = preserved;
+            } else if inc.code.trim().is_empty() && !local.code.trim().is_empty() {
+                inc.code = local.code.clone();
+            }
+        }
+    }
+
+    for local in prev {
+        if !incoming_ids.contains(&local.id)
+            && (is_recently_updated(&local.updated_at, now_utc)
+                || is_recently_updated(&local.created_at, now_utc))
+        {
+            let mut preserved = local.clone();
+            preserved.category =
+                normalize_supply_category(&preserved.category).unwrap_or_else(|_| "otro".into());
+            incoming.push(preserved);
+        }
+    }
 }
 
 pub fn is_valid_unit(value: &str) -> bool {
@@ -1058,6 +1310,9 @@ pub fn normalize_order(input: &OrderInput, data: &AppData) -> Result<Order, Stri
         supplies: input.supplies.clone(),
         images,
         storage_images: Vec::new(),
+        local_images: input.local_images.clone(),
+        has_local_images: !input.local_images.is_empty(),
+        local_images_count: input.local_images.len() as u32,
     })
 }
 
@@ -1070,9 +1325,10 @@ pub fn normalize_supply(input: &SupplyInput) -> Result<Supply, String> {
         return Err("El nombre del insumo es demasiado largo.".into());
     }
 
-    let category = clean(&input.category).to_lowercase();
-    if !is_valid_category(&category) {
-        return Err("La categoría del insumo no es válida.".into());
+    let category = normalize_supply_category(&input.category)?;
+    let code = clean(&input.code);
+    if code.chars().count() > 60 {
+        return Err("El código/SKU del insumo es demasiado largo.".into());
     }
     let unit = clean(&input.unit).to_lowercase();
     if !is_valid_unit(&unit) {
@@ -1100,11 +1356,20 @@ pub fn normalize_supply(input: &SupplyInput) -> Result<Supply, String> {
 
     Ok(Supply {
         id: input.id.clone().unwrap_or_default(),
+        code,
         name,
         category,
         unit,
         stock: round_money(input.stock),
         min_stock: round_money(input.min_stock),
+        reference_stock: round_money(
+            input
+                .reference_stock
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| input.stock.max(0.0)),
+        ),
+        deplete_without_alert: input.deplete_without_alert.unwrap_or(false),
+        buy_reminder_enabled: input.buy_reminder_enabled.unwrap_or(false),
         unit_cost: round_money(input.unit_cost),
         supplier,
         notes,
@@ -1160,6 +1425,217 @@ pub fn normalize_reminder(input: &ReminderInput) -> Result<Reminder, String> {
 
 pub fn round_money(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+// ────────────────────── Normalización y Anti-duplicados ──────────────────────
+
+/// Normaliza texto para comparaciones sin distinción de mayúsculas, tildes ni espacios extra.
+pub fn normalize_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        let mapped = match ch.to_lowercase().next().unwrap_or(ch) {
+            'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Extrae únicamente los dígitos de un número telefónico.
+pub fn normalize_phone_digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// Determina si dos teléfonos representan el mismo número, tolerando espacios, guiones,
+/// paréntesis y prefijos internacionales (+503, 00503, etc.) sin colisionar números cortos.
+pub fn phones_match(a: &str, b: &str) -> bool {
+    let da = normalize_phone_digits(a);
+    let db = normalize_phone_digits(b);
+    if da.len() < 4 || db.len() < 4 {
+        return false;
+    }
+    if da == db {
+        return true;
+    }
+    let ca = da.strip_prefix("00").unwrap_or(&da);
+    let cb = db.strip_prefix("00").unwrap_or(&db);
+    if ca == cb {
+        return true;
+    }
+    let has_intl_a = a.trim_start().starts_with('+') || da.starts_with("00");
+    let has_intl_b = b.trim_start().starts_with('+') || db.starts_with("00");
+    let (shorter, longer) = if ca.len() <= cb.len() {
+        (ca, cb)
+    } else {
+        (cb, ca)
+    };
+    let diff = longer.len() - shorter.len();
+    // Solo comparar sufijo si el número local tiene al menos 8 dígitos (p.ej. XXXX-XXXX)
+    // y el prefijo de país es de 1 a 4 dígitos.
+    if shorter.len() >= 8 && (1..=4).contains(&diff) && (has_intl_a || has_intl_b) {
+        return longer.ends_with(shorter);
+    }
+    false
+}
+
+/// Valida que un cliente no duplique teléfono, correo ni nombre completo+teléfono con otro cliente.
+/// Excluye `candidate_id` cuando se está editando un cliente existente.
+pub fn validate_customer_unique(
+    customers: &[Customer],
+    candidate_id: Option<&str>,
+    full_name: &str,
+    phone: &str,
+    email: &str,
+) -> Result<(), String> {
+    let cand_id = candidate_id.filter(|s| !s.is_empty());
+    let norm_email = email.trim().to_lowercase();
+    let norm_name = normalize_key(full_name);
+
+    for existing in customers {
+        if cand_id == Some(existing.id.as_str()) {
+            continue;
+        }
+        if !phone.trim().is_empty() && !existing.phone.trim().is_empty() && phones_match(phone, &existing.phone) {
+            return Err(format!(
+                "El teléfono ya está registrado para el cliente \"{}\".",
+                existing.full_name
+            ));
+        }
+        if !norm_email.is_empty() && !existing.email.trim().is_empty() && norm_email == existing.email.trim().to_lowercase() {
+            return Err(format!(
+                "El correo electrónico ya está registrado para el cliente \"{}\".",
+                existing.full_name
+            ));
+        }
+        if !norm_name.is_empty()
+            && norm_name == normalize_key(&existing.full_name)
+            && phone.trim().is_empty()
+            && existing.phone.trim().is_empty()
+        {
+            return Err(format!(
+                "Ya existe un cliente registrado con el nombre \"{}\".",
+                existing.full_name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Valida que no haya otro insumo con el mismo código/SKU (si se especifica).
+pub fn validate_supply_unique(
+    supplies: &[Supply],
+    candidate_id: Option<&str>,
+    code: &str,
+) -> Result<(), String> {
+    let norm_code = normalize_key(code);
+    if norm_code.is_empty() {
+        return Ok(());
+    }
+    let cand_id = candidate_id.filter(|s| !s.is_empty());
+    for existing in supplies {
+        if cand_id == Some(existing.id.as_str()) {
+            continue;
+        }
+        if !existing.code.trim().is_empty() && normalize_key(&existing.code) == norm_code {
+            return Err(format!(
+                "El código/SKU \"{}\" ya está asignado al insumo \"{}\".",
+                code.trim(),
+                existing.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Valida que no exista una categoría de insumo con el mismo nombre (sin tildes/mayúsculas).
+pub fn validate_supply_category_unique(custom_categories: &[String], name: &str) -> Result<(), String> {
+    let cleaned = normalize_supply_category(name)
+        .map_err(|_| "Escribe un nombre para el tipo de insumo.".to_string())?;
+    let norm = normalize_key(&cleaned);
+    if norm.is_empty() {
+        return Err("Escribe un nombre para el tipo de insumo.".to_string());
+    }
+    for built_in in SUPPLY_CATEGORIES {
+        if normalize_key(built_in) == norm {
+            return Err(format!("El tipo de insumo \"{}\" ya existe.", cleaned));
+        }
+    }
+    for existing in custom_categories {
+        if normalize_key(existing) == norm {
+            return Err(format!("El tipo de insumo \"{}\" ya existe.", existing));
+        }
+    }
+    Ok(())
+}
+
+/// Estilos integrados por categoría de prenda (para evitar duplicados con estilos personalizados).
+pub fn built_in_garment_styles(base_type: &str) -> &'static [&'static str] {
+    match base_type {
+        "camisa" => &["Clásico", "Mao", "Oversize", "Camisero", "Con pinzas"],
+        "pantalon" => &["Recto", "Baggy", "Skinny", "Acampanado", "Cargo"],
+        "vestido" => &["Línea A", "Tubo", "Acampanado", "Maxi", "Camisero"],
+        "bolso" => &["Tote", "Bandolera", "Mochila", "Cartera", "Estrella"],
+        "otro" => &[
+            "A medida",
+            "Arreglo / ajuste",
+            "Patrón libre",
+            "Hogar / decoración",
+            "Accesorio",
+            "Otro",
+        ],
+        _ => &[],
+    }
+}
+
+/// Valida que no exista un estilo/molde duplicado dentro de la misma categoría (sin tildes/mayúsculas).
+pub fn validate_garment_template_unique(
+    templates: &[CustomGarmentTemplate],
+    candidate_id: Option<&str>,
+    base_type: &str,
+    name: &str,
+) -> Result<(), String> {
+    let norm = normalize_key(name);
+    if norm.is_empty() {
+        return Err("Escribe un nombre para el estilo o artículo personalizado.".to_string());
+    }
+    let norm_base = base_type.trim().to_lowercase();
+    for built_in in built_in_garment_styles(&norm_base) {
+        if normalize_key(built_in) == norm {
+            return Err(format!(
+                "El estilo \"{}\" ya existe en esta categoría.",
+                built_in
+            ));
+        }
+    }
+    let cand_id = candidate_id.filter(|s| !s.is_empty());
+    for existing in templates {
+        if cand_id == Some(existing.id.as_str()) {
+            continue;
+        }
+        if existing.base_type.trim().to_lowercase() == norm_base && normalize_key(&existing.name) == norm {
+            return Err(format!(
+                "Ya existe \"{}\" en esta categoría.",
+                existing.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1356,5 +1832,278 @@ mod tests {
         let mov = &snap.collections.movimientos[0];
         assert!(mov.id.starts_with("mov_"));
         assert!(matches!(mov.kind.as_str(), "entrada" | "salida" | "devolucion" | "ajuste"));
+    }
+
+    #[test]
+    fn firestore_snapshot_sanitizes_images_without_windows_paths_or_storage() {
+        let mut data = base_data();
+        data.orders.push(Order {
+            id: "ord_img_1".into(),
+            customer_id: "c1".into(),
+            piece_name: "Vestido".into(),
+            due_date: "2026-12-01".into(),
+            images: vec![
+                "C:\\Users\\taller\\foto1.jpg".into(),
+                "\\\\SERVIDOR\\fotos\\foto2.png".into(),
+                "https://firebasestorage.googleapis.com/v0/b/x/o/a.webp".into(),
+                "data:image/webp;base64,UklGRh4AAABXRUJQ".into(),
+                "lan://order/ord_img_1/img_5.webp".into(),
+            ],
+            local_images: vec!["img_1.webp".into(), "img_2.png".into()],
+            ..Default::default()
+        });
+
+        let snap = data.to_firestore_snapshot("uid_test_rls");
+        let synced = &snap.collections.pedidos[0];
+        // Cero base64, cero URLs de Storage, cero rutas locales en la nube
+        assert!(synced.images.is_empty());
+        assert!(synced.storage_images.is_empty());
+        assert!(synced.local_images.is_empty());
+        // Solo metadatos ligeros en camelCase coherente con Firestore y TallerCostura_Android
+        assert!(synced.has_local_images);
+        assert_eq!(synced.local_images_count, 2);
+        let serialized = serde_json::to_value(synced).expect("serializar pedido");
+        assert_eq!(serialized["hasLocalImages"], serde_json::json!(true));
+        assert_eq!(serialized["localImagesCount"], serde_json::json!(2));
+        assert!(serialized.get("has_local_images").is_none());
+        assert!(serialized.get("local_images_count").is_none());
+    }
+
+    #[test]
+    fn order_backward_compat_deserialization_without_local_images() {
+        let legacy_json = r#"{
+            "id": "ord_legacy",
+            "customerId": "c1",
+            "pieceName": "Camisa",
+            "dueDate": "2026-12-01"
+        }"#;
+        let order: Order = serde_json::from_str(legacy_json).expect("deserialización retrocompatible");
+        assert!(order.local_images.is_empty());
+        assert!(!order.has_local_images);
+        assert_eq!(order.local_images_count, 0);
+    }
+
+    #[test]
+    fn phone_matching_handles_local_and_international_without_short_collisions() {
+        // Formatos locales habituales (con/sin guion y espacios)
+        assert!(phones_match("7123-4567", "71234567"));
+        assert!(phones_match("7123 4567", "7123-4567"));
+        // Prefijo internacional +503 y 00503 contra formato local de 8 dígitos
+        assert!(phones_match("+503 7123-4567", "7123-4567"));
+        assert!(phones_match("00503 71234567", "7123-4567"));
+        assert!(phones_match("+503 7123-4567", "0050371234567"));
+        // Números distintos NO deben colisionar
+        assert!(!phones_match("7123-4567", "7123-4568"));
+        // Números cortos distintos NO deben colisionar con números largos
+        assert!(!phones_match("4567", "+503 7123-4567"));
+        assert!(!phones_match("123456", "+503 71123456"));
+        // Vacíos o muy cortos no colisionan
+        assert!(!phones_match("", ""));
+        assert!(!phones_match("123", "123"));
+    }
+
+    #[test]
+    fn customer_uniqueness_excludes_self_on_edit_and_blocks_duplicates() {
+        let customers = vec![Customer {
+            id: "c1".into(),
+            full_name: "Ana María López".into(),
+            phone: "+503 7123-4567".into(),
+            email: "ana@taller.com".into(),
+            ..Default::default()
+        }];
+
+        // Editar el mismo cliente con su mismo teléfono/correo debe permitirse
+        assert!(validate_customer_unique(
+            &customers,
+            Some("c1"),
+            "Ana María López",
+            "7123-4567",
+            "ana@taller.com"
+        )
+        .is_ok());
+
+        // Crear cliente distinto con el mismo teléfono (formato local) debe fallar
+        assert!(validate_customer_unique(
+            &customers,
+            None,
+            "Carlos Pérez",
+            "7123-4567",
+            ""
+        )
+        .is_err());
+
+        // Crear cliente distinto con el mismo correo (mayúsculas) debe fallar
+        assert!(validate_customer_unique(
+            &customers,
+            None,
+            "Carlos Pérez",
+            "7888-9999",
+            "ANA@TALLER.COM"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn supply_category_and_template_uniqueness_ignore_case_accents_and_spaces() {
+        let custom_cats = vec!["Encaje fino".to_string()];
+        assert!(validate_supply_category_unique(&custom_cats, "  encaje   fino ").is_err());
+        assert!(validate_supply_category_unique(&custom_cats, "Botón").is_err());
+        assert!(validate_supply_category_unique(&custom_cats, "Lentejuela").is_ok());
+
+        let templates = vec![
+            CustomGarmentTemplate {
+                id: "tpl_1".into(),
+                name: "Bolso media luna".into(),
+                base_type: "bolso".into(),
+                style_name: "Bolso media luna".into(),
+                ..Default::default()
+            },
+            CustomGarmentTemplate {
+                id: "tpl_2".into(),
+                name: "Llavero personaje".into(),
+                base_type: "otro".into(),
+                style_name: "Llavero personaje".into(),
+                ..Default::default()
+            },
+        ];
+        // Duplicado en la misma categoría (ignorando mayúsculas/espacios/tildes) debe fallar
+        assert!(validate_garment_template_unique(&templates, None, "bolso", "  BOLSO   MEDIA LUNA ").is_err());
+        assert!(validate_garment_template_unique(&templates, None, "otro", "llavero   personaje").is_err());
+        // Duplicado contra estilo integrado de la categoría debe fallar
+        assert!(validate_garment_template_unique(&templates, None, "bolso", "estrella").is_err());
+        assert!(validate_garment_template_unique(&templates, None, "pantalon", "acampanado").is_err());
+        assert!(validate_garment_template_unique(&templates, None, "camisa", "clasico").is_err());
+        // Mismo nombre en otra categoría distinta o editando su propio ID debe permitirse
+        assert!(validate_garment_template_unique(&templates, Some("tpl_1"), "bolso", "Bolso media luna").is_ok());
+        assert!(validate_garment_template_unique(&templates, None, "pantalon", "Palazzo").is_ok());
+        assert!(validate_garment_template_unique(&templates, None, "otro", "Cojín decorativo").is_ok());
+
+        // Deserialización retrocompatible de AppData sin customGarmentTemplates
+        let legacy_app: AppData = serde_json::from_str(r#"{"version":2}"#).expect("legacy AppData");
+        assert!(legacy_app.custom_garment_templates.is_empty());
+        assert!(legacy_app.custom_supply_categories.is_empty());
+    }
+
+    #[test]
+    fn supply_sku_uniqueness_blocks_duplicate_and_allows_self_edit() {
+        let supplies = vec![Supply {
+            id: "s1".into(),
+            code: "TEL-001".into(),
+            name: "Lino crudo".into(),
+            ..Default::default()
+        }];
+        assert!(validate_supply_unique(&supplies, None, "tel-001").is_err());
+        assert!(validate_supply_unique(&supplies, Some("s1"), "TEL-001").is_ok());
+        assert!(validate_supply_unique(&supplies, None, "").is_ok());
+    }
+
+    #[test]
+    fn normalize_supply_category_strips_prefix_maps_builtins_and_preserves_custom() {
+        assert_eq!(normalize_supply_category("cat.tela").unwrap(), "tela");
+        assert_eq!(normalize_supply_category("CAT.Botón").unwrap(), "boton");
+        assert_eq!(normalize_supply_category("  Elástico ").unwrap(), "elastico");
+        assert_eq!(normalize_supply_category("cat.cat.otro").unwrap(), "otro");
+        assert_eq!(
+            normalize_supply_category("cat.media luna plastico").unwrap(),
+            "media luna plastico"
+        );
+        assert_eq!(
+            normalize_supply_category("  Media   luna  plastico ").unwrap(),
+            "Media luna plastico"
+        );
+        assert!(normalize_supply_category("").is_err());
+        assert!(normalize_supply_category("cat.").is_err());
+        assert!(normalize_supply_category(&"a".repeat(61)).is_err());
+    }
+
+    #[test]
+    fn normalize_supply_updates_from_otro_to_custom_category_cleanly() {
+        let initial = SupplyInput {
+            id: Some("sup_1".into()),
+            code: "MLP-01".into(),
+            name: "Argolla media luna".into(),
+            category: "otro".into(),
+            unit: "unidad".into(),
+            stock: 20.0,
+            min_stock: 5.0,
+            reference_stock: None,
+            deplete_without_alert: None,
+            buy_reminder_enabled: None,
+            unit_cost: 0.75,
+            supplier: "Mercería Central".into(),
+            notes: "".into(),
+        };
+        let s1 = normalize_supply(&initial).expect("initial supply");
+        assert_eq!(s1.category, "otro");
+
+        let mut updated_input = initial;
+        updated_input.category = "cat.media luna plastico".into();
+        let s2 = normalize_supply(&updated_input).expect("updated supply");
+        assert_eq!(s2.category, "media luna plastico");
+        assert_eq!(s2.code, "MLP-01");
+    }
+
+    #[test]
+    fn merge_incoming_supplies_preserves_newer_local_category_and_normalizes_remote() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T19:05:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let local = vec![
+            Supply {
+                id: "sup_1".into(),
+                code: "MLP-01".into(),
+                name: "Argolla media luna".into(),
+                category: "media luna plastico".into(),
+                created_at: "2026-12-10T18:00:00Z".into(),
+                updated_at: "2026-12-10T19:05:00Z".into(),
+                ..Default::default()
+            },
+            Supply {
+                id: "sup_new".into(),
+                code: "BRO-01".into(),
+                name: "Broche magnético de borde".into(),
+                category: "broche".into(),
+                created_at: "2026-12-10T19:05:02Z".into(),
+                updated_at: "2026-12-10T19:05:02Z".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Snapshot remoto atrasado: trae "otro" para sup_1 y aún no incluye sup_new
+        let mut stale_remote = vec![Supply {
+            id: "sup_1".into(),
+            code: "".into(),
+            name: "Argolla media luna".into(),
+            category: "otro".into(),
+            created_at: "2026-12-10T18:00:00Z".into(),
+            updated_at: "2026-12-10T19:00:00Z".into(),
+            ..Default::default()
+        }];
+        merge_incoming_supplies(&local, &mut stale_remote, now);
+        assert_eq!(stale_remote.len(), 2);
+        assert_eq!(stale_remote[0].category, "media luna plastico");
+        assert_eq!(stale_remote[0].code, "MLP-01");
+        assert!(stale_remote
+            .iter()
+            .any(|s| s.id == "sup_new" && s.category == "broche" && s.name == "Broche magnético de borde"));
+
+        // Snapshot remoto más reciente con prefijo "cat." y sin code se normaliza y preserva SKU local
+        let later = chrono::DateTime::parse_from_rfc3339("2026-12-10T19:10:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut newer_remote = vec![Supply {
+            id: "sup_1".into(),
+            code: "".into(),
+            name: "Argolla media luna".into(),
+            category: "cat.Broche metálico".into(),
+            created_at: "2026-12-10T18:00:00Z".into(),
+            updated_at: "2026-12-10T19:10:00Z".into(),
+            ..Default::default()
+        }];
+        merge_incoming_supplies(&local, &mut newer_remote, later);
+        // Fuera de la ventana de gracia (5 min después), sup_new no se reinyecta si el remoto ya lo eliminó
+        assert_eq!(newer_remote.len(), 1);
+        assert_eq!(newer_remote[0].category, "Broche metálico");
+        assert_eq!(newer_remote[0].code, "MLP-01");
     }
 }

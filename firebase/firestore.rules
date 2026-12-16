@@ -74,13 +74,14 @@ service cloud.firestore {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid)
           && validString(request.resource.data.name, 1, 120)
-          && request.resource.data.category in ['tela', 'hilo', 'boton', 'cierre', 'elastico', 'entretela', 'otro']
+          && validString(request.resource.data.category, 1, 60)
           && request.resource.data.unit in ['yarda', 'metro', 'unidad', 'cono', 'rollo', 'par', 'otro']
           && validNumberRange(request.resource.data.stock, -1000000, 1000000)
           && validNonNegativeNumber(request.resource.data.minStock)
           && validNonNegativeNumber(request.resource.data.unitCost)
           && validString(request.resource.data.supplier, 0, 160)
-          && validString(request.resource.data.notes, 0, 1000);
+          && validString(request.resource.data.notes, 0, 1000)
+          && validOptionalString(request.resource.data, 'code', 60);
       }
 
       // 4. Subcolección: movimientos (/talleres/{uid}/movimientos/{movId}) — Kárdex Inmutable
