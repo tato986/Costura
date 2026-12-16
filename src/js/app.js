@@ -880,28 +880,35 @@
       )
       .join("");
 
-    const rows = list
+    const cards = list
       .map((o) => {
         const diff = daysUntil(o.dueDate);
         const dueCls = o.status === "entregado" ? "" : diff != null && diff < 0 ? "color:var(--bad);font-weight:600" : "";
-        return `<tr data-action="open-order" data-id="${esc(o.id)}">
-          <td>
-            <div class="cell-main">${esc(o.pieceName)}</div>
-            <div class="cell-sub">${esc(o.garmentType === "otro" && o.customType ? o.customType : G.label(o.garmentType))}${o.styleName ? " · " + esc(tg(o.styleName)) : ""}</div>
-          </td>
-          <td>${esc(customerName(o.customerId))}</td>
-          <td>${statusPill(o.status)}</td>
-          <td>${prioTag(o.priority)}</td>
-          <td class="nowrap" style="${dueCls}">${esc(fmtDate(o.dueDate))}${o.status !== "entregado" && diff != null ? `<div class="cell-sub">${esc(relDue(o.dueDate))}</div>` : ""}</td>
-          <td class="num">${esc(money(o.estimatedCost))}</td>
-          <td class="num">${balance(o) > 0 ? `<span style="color:var(--warn);font-weight:600">${esc(money(balance(o)))}</span>` : `<span class="muted">—</span>`}</td>
-          <td>
+        const garmentSub = `${o.garmentType === "otro" && o.customType ? o.customType : G.label(o.garmentType)}${o.styleName ? " · " + tg(o.styleName) : ""}`;
+        const bal = balance(o);
+        return `<div class="client-card" role="button" tabindex="0" data-action="open-order" data-id="${esc(o.id)}">
+          <div class="client-top card-head-between">
+            <div style="min-width:0;flex:1">
+              <div class="client-name">${esc(o.pieceName)}</div>
+              <div class="client-phone">${esc(customerName(o.customerId))} · ${esc(garmentSub)}</div>
+            </div>
+            ${statusPill(o.status)}
+          </div>
+          <div class="card-meta-row">
+            ${prioTag(o.priority)}
+            <span class="card-due" style="${dueCls}">${esc(fmtDate(o.dueDate))}${o.status !== "entregado" && diff != null ? ` · ${esc(relDue(o.dueDate))}` : ""}</span>
+          </div>
+          <div class="client-stats card-foot-between">
+            <div class="card-metrics">
+              <span>${esc(t("orders.colCost"))}: <strong>${esc(money(o.estimatedCost))}</strong></span>
+              <span>${esc(t("orders.colBalance"))}: ${bal > 0 ? `<strong style="color:var(--warn)">${esc(money(bal))}</strong>` : `<span class="muted">—</span>`}</span>
+            </div>
             <div class="row-actions">
               <button class="icon-btn" type="button" title="${esc(t("common.edit"))}" data-action="edit-order" data-id="${esc(o.id)}"><svg><use href="#i-pencil"/></svg></button>
               <button class="icon-btn danger" type="button" title="${esc(t("common.delete"))}" data-action="delete-order" data-id="${esc(o.id)}"><svg><use href="#i-trash"/></svg></button>
             </div>
-          </td>
-        </tr>`;
+          </div>
+        </div>`;
       })
       .join("");
 
@@ -925,21 +932,16 @@
         <span class="spacer"></span>
         <button class="btn btn-ghost btn-sm" data-action="clear-filters"><svg><use href="#i-refresh"/></svg>${esc(t("orders.clearFilters"))}</button>
       </div>
-      <div class="card">
-        ${
-          list.length
-            ? `<div class="table-wrap"><table class="data">
-                <thead><tr><th>${esc(t("orders.colGarment"))}</th><th>${esc(t("orders.colClient"))}</th><th>${esc(t("orders.colStatus"))}</th><th>${esc(t("orders.colPriority"))}</th><th>${esc(t("orders.colDelivery"))}</th><th class="num">${esc(t("orders.colCost"))}</th><th class="num">${esc(t("orders.colBalance"))}</th><th></th></tr></thead>
-                <tbody>${rows}</tbody>
-              </table></div>`
-            : emptyBox(
-                "i-shirt",
-                orders().length ? t("orders.emptyFilteredTitle") : t("orders.emptyTitle"),
-                orders().length ? t("orders.emptyFilteredDesc") : t("orders.emptyDesc"),
-                `<button class="btn btn-primary btn-sm" data-action="new-order">${esc(t("home.createOrder"))}</button>`
-              )
-        }
-      </div>
+      ${
+        list.length
+          ? `<div class="client-grid">${cards}</div>`
+          : `<div class="card">${emptyBox(
+              "i-shirt",
+              orders().length ? t("orders.emptyFilteredTitle") : t("orders.emptyTitle"),
+              orders().length ? t("orders.emptyFilteredDesc") : t("orders.emptyDesc"),
+              `<button class="btn btn-primary btn-sm" data-action="new-order">${esc(t("home.createOrder"))}</button>`
+            )}</div>`
+      }
     </div>`;
   }
 
@@ -1231,6 +1233,7 @@
                       </div>
                       <div class="field full row-wrap">
                         <button class="btn btn-primary btn-sm" type="submit" data-auth-mode="login"><svg><use href="#i-check"/></svg>Iniciar sesión</button>
+                        <button class="btn btn-ghost btn-sm" type="button" data-action="sidebar-logout"><svg><use href="#i-logout"/></svg>Cerrar sesión</button>
                         <button class="btn btn-ghost btn-sm" type="button" data-action="firebase-register"><svg><use href="#i-plus"/></svg>Crear cuenta y subir tablas</button>
                         <button class="btn btn-ghost btn-sm" type="button" data-action="firebase-google-login">Iniciar con Google</button>
                       </div>
@@ -3441,30 +3444,34 @@
         const totalValue = Math.max(0, s.stock) * (s.unitCost || 0);
         const uLabel = unitLabel(s.unit);
 
-        return `<tr>
-          <td>
-            <div class="cell-main">${esc(s.name)}</div>
-            <div class="cell-sub">${esc(s.supplier ? t("supplies.supplierPrefix", { s: s.supplier }) : s.notes || t("supplies.noNotes"))}</div>
-          </td>
-          <td><span class="tag">${esc(catLabel(s.category))}</span></td>
-          <td>
+        return `<div class="client-card card-static">
+          <div class="client-top card-head-between">
+            <div style="min-width:0;flex:1">
+              <div class="client-name">${esc(s.name)}</div>
+              <div class="client-phone">${esc(s.supplier ? t("supplies.supplierPrefix", { s: s.supplier }) : s.notes || t("supplies.noNotes"))}</div>
+            </div>
+            <span class="tag">${esc(catLabel(s.category))}</span>
+          </div>
+          <div class="card-meta-row">
             <div class="stock-pill ${stockStatusClass}">
               <span class="stock-dot"></span>
               <strong>${s.stock}</strong> <span class="muted tiny">${esc(uLabel)}</span>
               <span class="stock-label tiny">(${esc(stockStatusText)})</span>
             </div>
-          </td>
-          <td class="num">${s.minStock} <span class="muted tiny">${esc(uLabel)}</span></td>
-          <td class="num">${money(s.unitCost)}</td>
-          <td class="num"><strong>${money(totalValue)}</strong></td>
-          <td>
+          </div>
+          <div class="client-stats card-foot-between">
+            <div class="card-metrics">
+              <span>${esc(t("supplies.colMin"))}: <strong>${s.minStock}</strong></span>
+              <span>Unit: <strong>${esc(money(s.unitCost))}</strong></span>
+              <span>Total: <strong>${esc(money(totalValue))}</strong></span>
+            </div>
             <div class="row-actions">
               <button class="icon-btn" type="button" title="${esc(t("supplies.addStockTitle"))}" data-action="add-stock-supply" data-id="${esc(s.id)}"><svg><use href="#i-plus"/></svg></button>
               <button class="icon-btn" type="button" title="${esc(t("supplies.editTitle"))}" data-action="edit-supply" data-id="${esc(s.id)}"><svg><use href="#i-pencil"/></svg></button>
               <button class="icon-btn danger" type="button" title="${esc(t("supplies.deleteTitle"))}" data-action="delete-supply" data-id="${esc(s.id)}"><svg><use href="#i-trash"/></svg></button>
             </div>
-          </td>
-        </tr>`;
+          </div>
+        </div>`;
       })
       .join("");
 
@@ -3476,7 +3483,7 @@
         `<button class="btn btn-primary" data-action="new-supply"><svg><use href="#i-plus"/></svg>${esc(t("supplies.newSupply"))}</button>`
       )}
 
-      <div class="stat-grid" style="grid-template-columns: repeat(4, 1fr); margin-bottom: 16px;">
+      <div class="stat-grid">
         <div class="stat-card">
           <div class="stat-label">${esc(t("supplies.statTotal"))}</div>
           <div class="stat-value">${suppList.length}</div>
@@ -3504,21 +3511,16 @@
         <span class="muted small">${filtered.length} ${esc(tp(filtered.length, "orders.result"))}</span>
       </div>
 
-      <div class="card">
-        ${
-          filtered.length
-            ? `<div class="table-wrap"><table class="data">
-                <thead><tr><th>${esc(t("supplies.colSupply"))}</th><th>${esc(t("supplies.colCategory"))}</th><th>${esc(t("supplies.colStock"))}</th><th class="num">${esc(t("supplies.colMin"))}</th><th class="num">${esc(t("supplies.colUnitCost"))}</th><th class="num">${esc(t("supplies.colValue"))}</th><th></th></tr></thead>
-                <tbody>${rows}</tbody>
-              </table></div>`
-            : emptyBox(
-                "i-scissors",
-                suppList.length ? t("supplies.emptyFilteredTitle") : t("supplies.emptyTitle"),
-                suppList.length ? t("supplies.emptyFilteredDesc") : t("supplies.emptyDesc"),
-                `<button class="btn btn-primary btn-sm" data-action="new-supply">${esc(t("supplies.createSupply"))}</button>`
-              )
-        }
-      </div>
+      ${
+        filtered.length
+          ? `<div class="client-grid">${rows}</div>`
+          : `<div class="card">${emptyBox(
+              "i-scissors",
+              suppList.length ? t("supplies.emptyFilteredTitle") : t("supplies.emptyTitle"),
+              suppList.length ? t("supplies.emptyFilteredDesc") : t("supplies.emptyDesc"),
+              `<button class="btn btn-primary btn-sm" data-action="new-supply">${esc(t("supplies.createSupply"))}</button>`
+            )}</div>`
+      }
     </div>`;
   }
 

@@ -907,6 +907,74 @@ export function startRealtimeWorkshopSync(uid) {
   stopRealtimeWorkshopSync();
   realtimeActiveUid = cleanUid;
 
+  // Escucha el documento raíz /talleres/{uid} para sincronizar nombre del taller y ajustes entre PC y móvil
+  const workshopDocRef = doc(runtime.db, "talleres", cleanUid);
+  const unsubWorkshop = onSnapshot(
+    workshopDocRef,
+    (docSnap) => {
+      if (realtimeActiveUid !== cleanUid) return;
+      if (docSnap.metadata && docSnap.metadata.hasPendingWrites) return;
+      if (!docSnap.exists()) return;
+      const remote = docSnap.data();
+      if (!remote || typeof remote !== "object") return;
+
+      const invoke = getTauriInvoke();
+      if (!invoke) return;
+
+      mirrorWriteQueue = mirrorWriteQueue
+        .then(async () => {
+          if (realtimeActiveUid !== cleanUid) return;
+          const current = await invoke("get_state");
+          const currentData = current && current.data ? current.data : current;
+          if (!currentData || typeof currentData !== "object") return;
+          const curSettings = currentData.settings || {};
+          const nextSettings = {
+            ...curSettings,
+            workshopName:
+              typeof remote.workshopName === "string" && remote.workshopName.trim()
+                ? remote.workshopName.trim()
+                : curSettings.workshopName || "Mi taller",
+            ownerName:
+              typeof remote.ownerName === "string" ? remote.ownerName : curSettings.ownerName || "",
+            currency:
+              typeof remote.currency === "string" && remote.currency.trim()
+                ? remote.currency.trim()
+                : curSettings.currency || "$",
+            defaultDueDays:
+              Number.isFinite(Number(remote.defaultDueDays)) && Number(remote.defaultDueDays) > 0
+                ? Number(remote.defaultDueDays)
+                : curSettings.defaultDueDays || 7,
+            language:
+              typeof remote.language === "string" && remote.language.trim()
+                ? remote.language.trim()
+                : curSettings.language || "es",
+            taxRatePercent:
+              Number.isFinite(Number(remote.taxRatePercent))
+                ? Number(remote.taxRatePercent)
+                : curSettings.taxRatePercent || 0,
+            taxLabel:
+              typeof remote.taxLabel === "string" && remote.taxLabel.trim()
+                ? remote.taxLabel.trim()
+                : curSettings.taxLabel || "IVA",
+          };
+          const nextState = { ...currentData, settings: nextSettings };
+          const saved = await invoke("sync_mirror_state", { incoming: nextState });
+          window.dispatchEvent(
+            new CustomEvent("costura:remote-sync", {
+              detail: { collection: "talleres", data: saved || nextState },
+            })
+          );
+        })
+        .catch(() => {
+          /* non-fatal */
+        });
+    },
+    () => {
+      /* error de red/permisos */
+    }
+  );
+  realtimeUnsubs.push(unsubWorkshop);
+
   const collectionsMap = [
     { fsName: "pedidos", localKey: "orders", seenNonEmpty: false },
     { fsName: "clientes", localKey: "customers", seenNonEmpty: false },
