@@ -28,6 +28,9 @@ base64 = "0.22"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
